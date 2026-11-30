@@ -4,6 +4,12 @@
 
 ### Added
 
+- Time per unit of work: `sp.work(amount, unit)` (per-call `work` and `work_unit` metadata)
+  gives a region a total work and a time per unit of it, shown as the `work` and
+  `time/work [s]` columns of `inspect` and the summary, sortable with `--sort per_work`,
+  compared with `diff --metric per_work`, and available as `MPIRegion.work_totals` and
+  `time_per_work`; runs of different sizes and different codes compare per particle-step or
+  cell-update rather than per call.
 - `scope-profiler import-timers` (`scope_profiler.flat_timers`) reads the flat timer reports
   a code prints - per-section totals and call counts, one file per rank, in blocks per
   iteration - into an aggregate HDF5 profile, so `inspect`, `diff`, `check`, `report` and the

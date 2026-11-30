@@ -37,6 +37,7 @@ METRICS = (
     "p99",
     "imbalance",
     "calls",
+    "per_work",
 )
 _SUMMARY_METRICS = {
     "gpu_total",
@@ -62,6 +63,7 @@ _METRIC_LABELS = {
     "p99": "p99 [s]",
     "imbalance": "imbalance [%]",
     "calls": "calls",
+    "per_work": "time/work [s]",
 }
 
 

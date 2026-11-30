@@ -11,6 +11,22 @@ class EventDataUnavailableError(RuntimeError):
     """Raised when a summary-only result is asked for per-call event data."""
 
 
+def combine_work_totals(totals) -> tuple[float, float, str | None] | None:
+    """Sum ``(work, seconds, unit)`` triples, skipping None; None if all are."""
+    work = 0.0
+    seconds = 0.0
+    unit = None
+    found = False
+    for item in totals:
+        if item is None:
+            continue
+        found = True
+        work += item[0]
+        seconds += item[1]
+        unit = unit if unit is not None else item[2]
+    return (work, seconds, unit) if found else None
+
+
 class Region:
     """Timing data for one region on one rank.
 
@@ -251,6 +267,38 @@ class Region:
     def event_metadata(self) -> tuple[dict, ...]:
         """Per-call scoped metadata, aligned with the event arrays."""
         return self._event_metadata
+
+    @property
+    def work_totals(self) -> tuple[float, float, str | None] | None:
+        """The work the calls reported, for time per unit of work.
+
+        A call reports its work as a number under the ``work`` metadata key
+        (``ProfileManager.metadata(work=n)``, or the ``metadata`` of a
+        decorator), and optionally its unit under ``work_unit``.
+
+        Returns
+        -------
+        tuple or None
+            ``(work, seconds, unit)``: the summed work, the summed duration of
+            the calls that reported work, and the first unit given (or None).
+            None when no call reported work.
+        """
+        work = 0.0
+        nanoseconds = 0
+        unit = None
+        found = False
+        for index, values in enumerate(self._event_metadata):
+            value = values.get("work") if values else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            found = True
+            work += float(value)
+            nanoseconds += int(self._end_times[index] - self._start_times[index])
+            if unit is None and values.get("work_unit") is not None:
+                unit = str(values["work_unit"])
+        if not found:
+            return None
+        return work, nanoseconds / NS_PER_SECOND, unit
 
     @property
     def thread_ids(self) -> "np.ndarray | None":

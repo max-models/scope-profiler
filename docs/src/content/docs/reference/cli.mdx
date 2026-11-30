@@ -198,8 +198,8 @@ glance.
 usage: scope-profiler inspect [-h] [--include INCLUDE [INCLUDE ...]]
                               [--exclude EXCLUDE [EXCLUDE ...]]
                               [--ranks RANKS [RANKS ...]]
-                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,name}] [--full]
-                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance} [...]]
+                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,per_work,name}] [--full]
+                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance,work,per_work} [...]]
                               [--source NAME [NAME ...]] [--top N]
                               [--metadata-only | --regions-only]
                               files [files ...]
@@ -235,7 +235,31 @@ Example output:
 
 <Code code={inspectSummary} lang="text" />
 
-Region durations are in seconds, aggregated over the selected ranks. See
+Region durations are in seconds, aggregated over the selected ranks.
+
+### Time per unit of work
+
+A region that reports how much work its calls did - particles pushed, cells
+updated, unknowns solved - gets two more columns: `work`, the total, and
+`time/work [s]`, the time of those calls divided by it. Runs of different sizes,
+and different codes, then compare per particle-step rather than per call:
+
+```python
+import scope_profiler as sp
+
+with sp.work(n_particles, "particle-steps"), push:
+    push_particles()
+```
+
+`sp.work(amount, unit)` is `sp.metadata(work=amount, work_unit=unit)`, so the
+`metadata` of a decorator works as well
+(`@sp.profile(metadata=lambda particles: {"work": len(particles)})`). Every
+call completed inside the scope reports the amount, nested regions included.
+Calls without a `work` value count towards neither the work nor its time. Sort
+by it with `--sort per_work`, and compare it with `diff --metric per_work`. It
+needs per-call data, so not `aggregation_mode`.
+
+See
 [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) for what each metadata field means.
 
 ### Showing a region's source
@@ -631,7 +655,7 @@ two configs, two job sizes - shows up as a single table.
 usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
                            [--exclude EXCLUDE [EXCLUDE ...]]
                            [--ranks RANKS [RANKS ...]]
-                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,calls}]
+                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,calls,per_work}]
                            [--sort {delta,pct,name}] [--threshold PCT]
                            [--top N]
                            file_a file_b
@@ -642,7 +666,7 @@ usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
 | `--include`       | Only compare regions matching these regex patterns                       |
 | `--exclude`       | Skip regions matching these regex patterns                               |
 | `--ranks`         | Restrict the statistics to these ranks, e.g. `0 2` or `0-3`              |
-| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance` or `calls` |
+| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance`, `calls` or `per_work` (time per unit of reported work, see [Time per unit of work](#time-per-unit-of-work)) |
 | `--sort`          | Order regions by descending `|delta|` (default), descending `|delta %|`, or `name` |
 | `--threshold`     | Only show regions whose absolute percent change is at least this many percent |
 | `--top`           | Print only the first `N` regions in `--sort` order                       |
