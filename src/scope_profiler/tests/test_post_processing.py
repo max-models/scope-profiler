@@ -2649,3 +2649,97 @@ def test_plot_durations_comparison_includes_regions_missing_from_a_run(tmp_path)
 
     names = {bar["region"] for bar in json.loads(data_path.read_text())["bars"]}
     assert names == {"setup", "old", "new"}
+
+
+def test_plot_speedup_loglog_uses_base_two_log_axes(tmp_path, monkeypatch):
+    import matplotlib.pyplot as plt
+
+    runs = []
+    for num_ranks, scale in ((1, 1), (2, 2), (8, 4)):
+        path = tmp_path / f"ranks_{num_ranks}.h5"
+        _write_sample_h5(
+            path,
+            _sample_file_data(num_ranks, 100 // scale, 200 // scale),
+        )
+        runs.append(read_h5(path))
+
+    captured = {}
+    original_close = plt.close
+
+    def fake_close(fig=None):
+        ax = fig.get_axes()[0]
+        captured["scales"] = (ax.get_xscale(), ax.get_yscale())
+        captured["xticks"] = list(ax.get_xticks())
+        captured["yticks"] = list(ax.get_yticks())
+        captured["yticklabels"] = [t.get_text() for t in ax.get_yticklabels()]
+        original_close(fig)
+
+    monkeypatch.setattr(plt, "close", fake_close)
+
+    data_file = tmp_path / "speedup.json"
+    plot_speedup(
+        runs,
+        filepath=str(tmp_path / "speedup.png"),
+        verbose=False,
+        loglog=True,
+        data_filepath=data_file,
+        data_format="json",
+    )
+
+    assert captured["scales"] == ("log", "log")
+    assert captured["xticks"] == [1, 2, 8]
+    # Powers of two from the baseline up to the ideal speedup of 8.
+    assert captured["yticks"] == [1, 2, 4, 8]
+    assert captured["yticklabels"] == ["1", "2", "4", "8"]
+    assert json.loads(data_file.read_text())["options"]["loglog"] is True
+
+
+def test_plot_speedup_loglog_rejects_a_categorical_x_field(tmp_path):
+    runs = []
+    for name in ("a", "b"):
+        path = tmp_path / f"{name}.h5"
+        _write_sample_h5(
+            path,
+            _sample_file_data(1, 100, 200),
+            metadata={"build_variant": name},
+        )
+        runs.append(read_h5(path))
+
+    with pytest.raises(ValueError, match="log-log"):
+        plot_speedup(runs, x_field="build_variant", verbose=False, loglog=True)
+
+
+def test_power_of_two_tick_labels():
+    from scope_profiler.plotting_scripts.scaling import (
+        _power_of_two_label,
+        _powers_of_two,
+    )
+
+    assert _powers_of_two([0.3, 1.0, 3.0]) == [0.25, 0.5, 1.0, 2.0, 4.0]
+    assert [_power_of_two_label(t) for t in (0.25, 1.0, 4.0)] == ["1/4", "1", "4"]
+
+
+def test_post_processing_cli_export_plot_data_loglog(tmp_path):
+    file_one = tmp_path / "run_1.h5"
+    file_two = tmp_path / "run_2.h5"
+    output_dir = tmp_path / "figures"
+    _write_sample_h5(file_one, _sample_file_data(1, 100, 200))
+    _write_sample_h5(file_two, _sample_file_data(2, 50, 100))
+
+    export_main(
+        [
+            "plot-data",
+            str(file_one),
+            str(file_two),
+            "-o",
+            str(output_dir),
+            "--format",
+            "json",
+            "--plots",
+            "speedup",
+            "--loglog",
+        ],
+    )
+
+    payload = json.loads((output_dir / "speedup_data.json").read_text())
+    assert payload["options"]["loglog"] is True

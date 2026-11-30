@@ -345,6 +345,17 @@ def _add_log_scale_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_loglog_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--loglog",
+        action="store_true",
+        help=(
+            "Draw the speedup plot on base-2 log-log axes, so that ideal "
+            "scaling is the diagonal; needs a numeric --x field."
+        ),
+    )
+
+
 def _add_roofline_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--flops-metric",
@@ -497,6 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "omp_num_threads, total_cores, or any metadata field"
             ),
         )
+        _add_loglog_arg(preset)
 
     for kind, (description, _is_default) in _PLOT_CATALOG.items():
         plot_parser = _build_plot_kind_parser(subparsers, kind, description)
@@ -530,6 +542,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "omp_num_threads, total_cores, or any metadata field"
                 ),
             )
+            if kind == "speedup":
+                _add_loglog_arg(plot_parser)
             if kind == "weak_scaling_efficiency":
                 plot_parser.add_argument(
                     "--work-per-rank",
@@ -703,6 +717,7 @@ def build_export_parser() -> argparse.ArgumentParser:
             "omp_num_threads, total_cores, or any metadata field"
         ),
     )
+    _add_loglog_arg(plot_data)
     plot_data.add_argument(
         "--with",
         dest="companions",
@@ -896,6 +911,7 @@ def _plot_options(args: argparse.Namespace, name: str):
         ),
         "perf_event_metric": metric if name == "perf_events" else None,
         "speedup_x_field": getattr(args, "x", "num_ranks"),
+        "speedup_loglog": getattr(args, "loglog", False),
         "work_per_rank": getattr(args, "work_per_rank", None),
         "start_time": getattr(args, "start_time", None),
         "end_time": getattr(args, "end_time", None),
@@ -1324,6 +1340,7 @@ def _render_selected_plots(
             data_filepath=speedup_data_path,
             data_format=data_format,
             backend=args.backend,
+            loglog=options["speedup_loglog"],
         )
         saved.extend(path for path in (path, speedup_data_path) if path)
 

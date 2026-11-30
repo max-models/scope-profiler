@@ -815,6 +815,7 @@ scope-profiler plot perf_events perf_events_example.h5 \
 | `--metric`           | imbalance  | Per-call duration statistic plotted per rank: any of `avg`, `min`, `max`, `total` (default: `total`) |
 | `--metric`           | likwid     | Name of the LIKWID derived metric or raw event to plot, e.g. `CPI`, `MFlops/s` |
 | `--x`                | speedup, weak_scaling, weak_scaling_efficiency, scaling_efficiency | X-axis: `num_ranks` (default), `num_nodes`, `omp_num_threads`, `total_cores`, or any other metadata field |
+| `--loglog`           | speedup    | Base-2 log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and a wide range of resources stays readable. Needs a numeric `--x` (`num_ranks`, `num_nodes`, `omp_num_threads`, `total_cores`) |
 | `--work-per-rank`    | weak_scaling_efficiency | Work per rank in each file, in the order the files are given, in any unit (grid cells, particles, unknowns). Checked to be equal across the files: weak-scaling efficiency compares runs that each do the same work, so unequal values are an error rather than a misleading curve |
 
 When `-o/--output` is supplied, the CLI saves one `<name>_plot.png` per plot
@@ -857,7 +858,7 @@ scope-profiler export plot-data run_1.h5 run_2.h5 -o data \
 With JSON, each data file includes a `colors` map matching the plot colors.
 `plot-data` supports the same data-selection flags as `plot`, plus `--plots`,
 `--format`, `--metrics`, `--bins`, `--imbalance-metric`, `--likwid-metric`,
-and `--x`.
+`--x` and `--loglog` (recorded as `options.loglog` in the speedup JSON).
 
 ### Exporting to `.prof` for snakeviz
 

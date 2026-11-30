@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `buildSpeedupFigure` takes `loglog` (or reads `options.loglog` from the
+  payload) and draws base-2 log-log axes with y ticks at powers of two; only
+  for numeric x values.
 - `buildDurationsFigure` gives a stacked segment only the bars it sits under,
   ordering the axis through `layout.xaxis.categoryarray`; a segment per child
   region used to carry a column for every region.

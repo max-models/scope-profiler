@@ -566,6 +566,15 @@ def test_comparison_of_run_sizes_shows_a_speedup_chart(tmp_path):
     # Only ranks differ (one thread each makes cores a copy of ranks), so there
     # is nothing to switch to.
     assert 'class="chart-axis"' not in document
+    # The speedup chart can switch to base-2 log-log axes; the bundled
+    # builders honour the option the button sets.
+    assert re.search(
+        r'<button type="button" class="chart-loglog" data-chart="[^"]+"'
+        r' aria-pressed="false"',
+        document,
+    )
+    assert 'querySelectorAll(".chart-loglog")' in document
+    assert document.count('class="chart-loglog"') == 1
     assert '"variants"' not in document
     # Across run sizes, the durations bars show a call, not a sum over ranks.
     assert "each region&#x27;s mean call duration" in document or (
