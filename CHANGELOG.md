@@ -6,7 +6,8 @@
 
 - `plot speedup --loglog` (and `loglog=True` in `plot_speedup`) draws the speedup on base-2
   log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and runs over
-  a wide range of resources stay readable; `export plot-data --loglog` records it in the JSON.
+  a wide range of resources stay readable; `export plot-data --loglog` records it in the JSON,
+  and the HTML report's speedup chart has a "log-log" button that switches to it.
 - Catalogues (`scope-profiler site`): runs named by their parallelism and variant when their
   file names say nothing or repeat (`np4`, `np4 x 2 threads`, `np4 · cupy`), scaling charts per
   variant, executions on different machines kept apart (a line per run and machine over time,

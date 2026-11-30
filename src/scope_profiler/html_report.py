@@ -1858,6 +1858,15 @@ def _chart_sections(
                     for position, variant in enumerate(variants)
                 )
             )
+        if panel["payload"].get("plot") == "speedup":
+            # Base-2 log-log axes keep a wide range of run sizes readable and
+            # make ideal scaling the diagonal; drawn by the builder's loglog.
+            axis_buttons += (
+                '<button type="button" class="chart-loglog"'
+                f' data-chart="{chart_id}" aria-pressed="false"'
+                ' title="Base-2 log-log axes: ideal scaling is the diagonal">'
+                "log-log</button>"
+            )
         fragments.append(
             f'<details class="chart-panel"{" open" if panel["open"] else ""}>'
             '<summary><span class="chart-heading" role="heading" aria-level="3">'
@@ -2188,6 +2197,18 @@ for (const button of document.querySelectorAll(".chart-axis")) {
     for (const label of panel.querySelectorAll("[data-axis-label]")) {
       label.textContent = variant.label;
     }
+    draw(chart);
+  });
+}
+// The speedup chart's log-log switch: base-2 log axes, through the builder's
+// loglog option, kept when the x-axis buttons swap the payload.
+for (const button of document.querySelectorAll(".chart-loglog")) {
+  const chart = scopeProfilerCharts.find((item) => item.id === button.dataset.chart);
+  if (!chart) continue;
+  button.addEventListener("click", () => {
+    const loglog = button.getAttribute("aria-pressed") !== "true";
+    button.setAttribute("aria-pressed", String(loglog));
+    chart.options = { ...chart.options, loglog };
     draw(chart);
   });
 }
