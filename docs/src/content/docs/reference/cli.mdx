@@ -808,6 +808,60 @@ up to the latency of the last message. `(outside regions)` is time the late
 rank spent in no region: instrument more of the step to name it. From Python:
 `scope_profiler.mpi_waits.analyse_mpi_waits(results)`.
 
+## `scope-profiler what-if`
+
+The largest region is not always the one worth optimising. When the other
+ranks wait for one slow rank, speeding up a region only the fast ranks spend
+time in saves nothing, and speeding up the slow rank's part can save more than
+its share suggests. `what-if` answers from one recorded run, without running it
+again: it replays every rank's timeline with a region made `--factor` times
+faster, keeping the dependencies between the ranks, and ranks the regions by
+what the whole run would save.
+
+```text
+usage: scope-profiler what-if [-h] [--regions NAME [NAME ...]]
+                              [--factor FACTOR] [--top N]
+                              [--align {auto,none,collectives}] [--json]
+                              file
+```
+
+| Flag        | Description                                                                 |
+| ----------- | --------------------------------------------------------------------------- |
+| `file`      | A profile with per-call data; MPI regions (as for `waits`) make the replay follow the ranks' dependencies |
+| `--regions` | Regions to try (default: the `--top` regions by time on their busiest rank) |
+| `--factor`  | How many times faster (default 2); `inf` removes the region                 |
+| `--top`     | How many regions to try by default (default 10)                             |
+| `--align`   | Clock alignment across nodes, as for [`waits`](#scope-profiler-waits)       |
+| `--json`    | Print the predictions as JSON                                               |
+
+```text
+What if a region were 2x faster (replayed run: 0.093 s)
+  ╭────────────────┬─────────────────┬──────────────┬──────────────────────╮
+  │ region         │ run saves [s]   │ of the run   │ naive estimate [s]   │
+  ├────────────────┼─────────────────┼──────────────┼──────────────────────┤
+  │ slow           │ 0.045           │ 48.4%        │ 0.045                │
+  │ (MPI transfer) │ 0.0015          │ 1.6%         │ 0.0015               │
+  │ fast           │ 0               │ 0.0%         │ 0.015                │
+  ╰────────────────┴─────────────────┴──────────────┴──────────────────────╯
+```
+
+The timeline of each rank is cut at its MPI calls. Each compute segment
+shrinks by the time it spent in the region times `1 - 1/factor`; each MPI call
+keeps its measured transfer time (its time minus its waiting, as `waits`
+splits it) but ends only once its partners allow: an allreduce or barrier when
+the last rank has arrived, a bcast when the root has, a reduce's root when
+every contribution has, a receive when its sender has entered the send. The
+run's time is that of its slowest rank, and the saving is measured against the
+replay of the run as recorded. `(MPI transfer)` makes every transfer faster
+instead: a faster network. The naive estimate is the region's time on its
+busiest rank times `1 - 1/factor`, what "optimise the biggest region" assumes.
+
+It assumes the region's work scales with the factor and nothing else changes
+(no new contention, the same messages); point-to-point dependencies other than
+the matched receives are not followed. This is causal profiling (as in Coz),
+done offline on the recorded timeline. From Python:
+`scope_profiler.what_if.what_if(results)`.
+
 ## `scope-profiler check`
 
 Use `check` in CI to fail when a candidate exceeds a performance budget:

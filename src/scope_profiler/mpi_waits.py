@@ -299,29 +299,27 @@ def _waits(instance: Instance) -> list[tuple[Call, int, int]]:
     ]
 
 
-def analyse_mpi_waits(results, align: str = "auto") -> dict:
-    """Split the MPI time of a run into waiting and transfer, and blame the waits.
+@dataclass
+class MatchedCalls:
+    """The MPI calls of a run, matched across ranks, with their measured waits."""
 
-    Parameters
-    ----------
-    results : ProfilingResults
-        A run with MPI regions (``profile_mpi_comm`` or the C++ wrappers),
-        loaded with its per-call data (:func:`~scope_profiler.read_h5`).
-    align : {"auto", "none", "collectives"}, optional
-        Clock alignment: ``"none"`` uses the timestamps as recorded (right on
-        one node), ``"collectives"`` aligns every rank on the exits of
-        barriers and allreduces, ``"auto"`` (default) aligns when the run
-        recorded more than one node.
+    calls: dict
+    instances: list
+    offsets: dict
+    aligned: bool
+    unmatched: int
+    notes: list
+    """Rank -> its :class:`Call` objects in start order, on corrected clocks."""
+    """Every matched :class:`Instance` (collectives, then point to point)."""
+    """Rank -> the clock offset subtracted from its timestamps, in ns."""
 
-    Returns
-    -------
-    dict
-        ``operations`` (per operation: ``calls``, ``seconds``, ``wait``,
-        ``transfer``), ``blame`` (per late rank and region: the ``wait`` it
-        caused the others and the number of ``instances``), ``ranks`` (per
-        rank: ``waited`` and ``caused``), ``total`` (``mpi``, ``wait``,
-        ``transfer``), ``unmatched_receives``, ``aligned`` and ``notes``.
-        Times are in seconds.
+
+def match_mpi_calls(results, align: str = "auto") -> MatchedCalls:
+    """Match a run's MPI calls across ranks and measure each call's waiting.
+
+    Sets :attr:`Call.wait` (nanoseconds spent waiting for a late partner) and
+    :attr:`Call.late_rank` on every call that waited; see the module
+    docstring for the matching and :func:`analyse_mpi_waits` for ``align``.
     """
     if align not in {"auto", "none", "collectives"}:
         raise ValueError(f"align must be auto, none or collectives, got {align!r}")
@@ -347,16 +345,52 @@ def analyse_mpi_waits(results, align: str = "auto") -> dict:
                 call.end -= offsets[call.rank]
     p2p, unmatched = _p2p_instances(calls)
     instances.extend(p2p)
+    for instance in instances:
+        for call, late_rank, wait_end in _waits(instance):
+            wait = min(max(0, wait_end - call.start), call.end - call.start)
+            if wait > 0:
+                call.wait += wait
+                call.late_rank = late_rank
+    return MatchedCalls(calls, instances, offsets, aligned, unmatched, notes)
+
+
+def analyse_mpi_waits(results, align: str = "auto") -> dict:
+    """Split the MPI time of a run into waiting and transfer, and blame the waits.
+
+    Parameters
+    ----------
+    results : ProfilingResults
+        A run with MPI regions (``profile_mpi_comm`` or the C++ wrappers),
+        loaded with its per-call data (:func:`~scope_profiler.read_h5`).
+    align : {"auto", "none", "collectives"}, optional
+        Clock alignment: ``"none"`` uses the timestamps as recorded (right on
+        one node), ``"collectives"`` aligns every rank on the exits of
+        barriers and allreduces, ``"auto"`` (default) aligns when the run
+        recorded more than one node.
+
+    Returns
+    -------
+    dict
+        ``operations`` (per operation: ``calls``, ``seconds``, ``wait``,
+        ``transfer``), ``blame`` (per late rank and region: the ``wait`` it
+        caused the others and the number of ``instances``), ``ranks`` (per
+        rank: ``waited`` and ``caused``), ``total`` (``mpi``, ``wait``,
+        ``transfer``), ``unmatched_receives``, ``aligned`` and ``notes``.
+        Times are in seconds.
+    """
+    matched = match_mpi_calls(results, align)
+    calls, instances, offsets = matched.calls, matched.instances, matched.offsets
+    ranks = sorted(calls)
+    aligned, unmatched, notes = matched.aligned, matched.unmatched, matched.notes
 
     timelines: dict[int, tuple] = {}
     blame: dict[tuple[int, str], list] = defaultdict(lambda: [0, 0])
     for instance in instances:
-        for call, late_rank, wait_end in _waits(instance):
-            wait = max(0, wait_end - call.start)
-            if wait <= 0:
+        for call in instance.calls:
+            if not call.wait:
                 continue
-            call.wait += wait
-            call.late_rank = late_rank
+            late_rank = call.late_rank
+            wait = call.wait
             if late_rank not in timelines:
                 timelines[late_rank] = _innermost_timeline(
                     results,

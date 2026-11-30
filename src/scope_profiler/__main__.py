@@ -69,6 +69,9 @@ The subcommands:
 - ``scope-profiler waits profiling_data.h5`` - splits each rank's MPI time
   into waiting for a late partner and transfer, and names the late rank and
   the region it was in. See ``scope_profiler.mpi_waits``.
+- ``scope-profiler what-if profiling_data.h5`` - replays the recorded ranks
+  and their MPI dependencies with each region made faster, and ranks the
+  regions by what the whole run would save. See ``scope_profiler.what_if``.
 - ``scope-profiler import-timers timer/ -o out.h5`` - reads the flat timer
   reports another code prints (per-section totals and call counts, one file
   per rank) into a profile that ``inspect``, ``diff`` and ``report`` take.
@@ -635,6 +638,13 @@ def _waits(argv):
     return waits_main(argv)
 
 
+def _what_if(argv):
+    """Handle ``scope-profiler what-if``: replay the run with a region sped up."""
+    from scope_profiler.what_if import main as what_if_main
+
+    return what_if_main(argv)
+
+
 def _tags(argv):
     """Handle ``scope-profiler tags``: list the available opt-in tags."""
     from scope_profiler.tags_cli import main as tags_main
@@ -902,6 +912,7 @@ _COMMANDS = {
     "diff": _diff,
     "scaling-model": _scaling_model,
     "waits": _waits,
+    "what-if": _what_if,
     "check": _check,
     "tags": _tags,
     "benchmark": _benchmark,
@@ -1000,6 +1011,12 @@ def main(argv=None):
         add_help=False,
         help="Split MPI time into waiting and transfer and name the late rank "
         "and region (see `scope-profiler waits --help`)",
+    )
+    subparsers.add_parser(
+        "what-if",
+        add_help=False,
+        help="Predict the run's saving when a region is made faster, by "
+        "replaying the ranks (see `scope-profiler what-if --help`)",
     )
     subparsers.add_parser(
         "tags",

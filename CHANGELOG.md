@@ -4,6 +4,11 @@
 
 ### Added
 
+- `scope-profiler what-if` (`scope_profiler.what_if`) predicts how much the whole run saves
+  when a region is made faster (or removed), by replaying every rank's recorded timeline with
+  its MPI dependencies (collectives, roots, late senders); next to the naive estimate, it
+  shows when the others set the pace and a speed-up saves nothing. `(MPI transfer)` tries a
+  faster network.
 - `scope-profiler waits` (`scope_profiler.mpi_waits`) splits each rank's MPI time into
   waiting for a late partner and transfer, and charges the waiting to the rank that arrived
   last and the innermost region it was in: collectives are matched across ranks by
