@@ -4,6 +4,11 @@
 
 ### Added
 
+- `scope-profiler scaling-model` (`scope_profiler.scaling_model`) fits each region's time over
+  the run size of a scaling series with one Extra-P-style term, `c0 + c1 * p^i * log2(p)^j`,
+  chosen by leave-one-out prediction error, and reports the predicted time at larger runs,
+  Amdahl's serial fraction, the run size at which another region takes over as the most
+  expensive, and the one at which the whole run's parallel efficiency falls below 50 %.
 - Time per unit of work: `sp.work(amount, unit)` (per-call `work` and `work_unit` metadata)
   gives a region a total work and a time per unit of it, shown as the `work` and
   `time/work [s]` columns of `inspect` and the summary, sortable with `--sort per_work`,

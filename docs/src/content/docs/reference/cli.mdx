@@ -700,6 +700,63 @@ same way and does not count a regression within the noise as a violation, and
 `--json` (like the MCP `compare_profiles` tool, which accepts lists of paths)
 adds `noise` and `significant` to every region.
 
+## `scope-profiler scaling-model`
+
+Fit how each region's time grows with the run size, from the profiles of a
+scaling series, and predict larger runs. Every region gets one term of the
+performance-model normal form of Extra-P (Calotoiu et al., SC'13):
+
+```text
+t(p) = c0 + c1 * p^i * log2(p)^j
+```
+
+with `i` from -1 to 2 (negative exponents for the shrinking time of a strong
+scaling study, positive ones for growing communication) and `j` in 0, 1, 2. The
+term that best predicts each run from the others wins (leave-one-out), not the
+one that best passes through the points.
+
+```text
+usage: scope-profiler scaling-model [-h] [--x FIELD] [--predict P [P ...]]
+                                    [--include REGEX [REGEX ...]]
+                                    [--exclude REGEX [REGEX ...]]
+                                    [--metric {max,mean}] [--top N] [--json]
+                                    files [files ...]
+```
+
+| Flag        | Description                                                              |
+| ----------- | ------------------------------------------------------------------------ |
+| `files`     | The profiles of the series (globs allowed), at three or more run sizes; repeated runs of one size are averaged |
+| `--x`       | The run size `p`: `num_ranks` (default), `num_nodes`, `omp_num_threads`, `total_cores` or any numeric metadata field |
+| `--predict` | Run sizes to predict at (default: 2x, 4x and 16x the largest run); more than 4x the largest is marked as an extrapolation |
+| `--metric`  | A region's time on a run: its slowest rank's total (`max`, default, what the other ranks wait for) or the mean over ranks |
+| `--top`     | Model the `N` regions with the most time on the largest run (default 8, `0` for all) |
+| `--json`    | Print the models, predictions and findings as JSON                      |
+
+```bash
+scope-profiler scaling-model 'runs/np*.h5' --predict 512 2048
+```
+
+```text
+Scaling models, p = num_ranks (1, 2, 4, 8, 16)
+  ╭───────────────┬──────────────────────┬─────────┬──────────┬─────────────┬──────────────╮
+  │ region        │ model                │ error   │ serial   │ t(512) [s]  │ t(2048) [s]  │
+  ├───────────────┼──────────────────────┼─────────┼──────────┼─────────────┼──────────────┤
+  │ push          │ 8 * p^(-1)           │ 0.0%    │ 0.0%     │ 0.01562*    │ 0.003906*    │
+  │ halo_exchange │ 0.05 * log2(p)       │ 0.0%    │ -        │ 0.45*       │ 0.55*        │
+  │ (whole run)   │ 1.316 + 7.7 * p^(-1) │ 2.5%    │ 14.6%    │ 1.331*      │ 1.32*        │
+  ╰───────────────┴──────────────────────┴─────────┴──────────┴─────────────┴──────────────╯
+  At num_ranks = 32, halo_exchange is predicted to take more time than push.
+  The whole run's parallel efficiency is predicted to fall below 50% at num_ranks = 8 (49%).
+```
+
+Below the table: the run size at which another region overtakes the one that
+takes the most time on the largest run, and the one at which the whole run's
+parallel efficiency (`t(p0) p0 / (t(p) p)`, from the model of its setup-to-finalize
+time) falls below 50 %. `serial` is Amdahl's serial fraction of a shrinking
+region, `c0 / t(p_min)`. Three run sizes are the minimum; with five or more the
+choice of model means something. From Python:
+`scope_profiler.scaling_model.scaling_models(runs)` returns the same as `--json`.
+
 ## `scope-profiler check`
 
 Use `check` in CI to fail when a candidate exceeds a performance budget:
