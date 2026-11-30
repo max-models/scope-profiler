@@ -1067,3 +1067,19 @@ test("buildFigure adds linear/log switches for both axes", () => {
     [{ "xaxis.type": "log" }, { "yaxis.type": "log" }],
   );
 });
+
+test("speedup loglog draws base-2 log axes", () => {
+  const payload = {
+    options: { x_field: "num_ranks", baseline: 1, loglog: true },
+    points: [
+      { region: "solve", num_ranks: 1, speedup: 1 },
+      { region: "solve", num_ranks: 8, speedup: 3 },
+    ],
+  };
+  const figure = buildSpeedupFigure(payload);
+  assert.equal(figure.layout.xaxis.type, "log");
+  assert.equal(figure.layout.yaxis.type, "log");
+  assert.deepEqual(figure.layout.yaxis.tickvals, [1, 2, 4, 8]);
+  const linear = buildSpeedupFigure(payload, { loglog: false });
+  assert.equal(linear.layout.yaxis.type, undefined);
+});

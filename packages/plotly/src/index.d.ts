@@ -273,6 +273,8 @@ export interface BuildOptions extends SummaryOptions {
   valueKey?: string;
   colorscale?: string;
   logScale?: boolean;
+  /** Scaling plots: base-2 log-log axes (numeric x values only). */
+  loglog?: boolean;
   variability?: "none" | "band" | "error";
   comparison?: "side-by-side" | "absolute" | "percent";
   sortBy?: "regression" | "name";

@@ -187,6 +187,10 @@ the problem size is fixed and the ideal is a speedup proportional to the rank
 count; `buildWeakScalingEfficiencyFigure` is for one that grows the problem
 with the machine, where the ideal is constant runtime.
 
+With `loglog: true` (or `options.loglog` in the payload, as written by
+`scope-profiler export plot-data --loglog`), a scaling curve with numeric x
+values is drawn on base-2 log-log axes, ticked at powers of two.
+
 ## Rendering and redrawing
 
 `renderFigure(plotly, element, figure, config)` draws a figure with any

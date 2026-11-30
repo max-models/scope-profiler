@@ -81,6 +81,21 @@ def _scaling_options(x_field: str, baseline_key) -> dict:
     }
 
 
+def _powers_of_two(values: Sequence[float]) -> list[float]:
+    """The powers of two spanning the positive ``values``, as base-2 log ticks."""
+    exponents = np.log2([value for value in values if value > 0])
+    low = int(np.floor(exponents.min()))
+    high = int(np.ceil(exponents.max()))
+    return [2.0**exponent for exponent in range(low, high + 1)]
+
+
+def _power_of_two_label(value: float) -> str:
+    """Tick label for a power of two: ``4`` above one, ``1/4`` below."""
+    if value >= 1:
+        return str(int(value))
+    return f"1/{round(1 / value)}"
+
+
 def plot_speedup(
     profiling_data: ProfilingResults | Sequence[ProfilingResults],
     x_field: str = "num_ranks",
@@ -95,6 +110,7 @@ def plot_speedup(
     data_format: str = "csv",
     backend: str = "matplotlib",
     return_fig: bool = False,
+    loglog: bool = False,
 ) -> object | None:
     """Plot scope speedup versus a chosen parallelism/metadata field using maxplotlib.
 
@@ -102,6 +118,11 @@ def plot_speedup(
     ----------
     backend : str
         Backend to use for rendering: "matplotlib" (default) or "plotly".
+    loglog : bool
+        Draw both axes on a base-2 logarithmic scale, with ticks at powers of
+        two. Ideal scaling is then the diagonal, and runs over a wide range of
+        resources stay readable. Needs a numeric scaling x field
+        (``num_ranks``, ``num_nodes``, ``omp_num_threads`` or ``total_cores``).
     """
     Canvas = _ps._get_canvas()
     runs = _as_runs(profiling_data)
@@ -116,12 +137,19 @@ def plot_speedup(
         raise ValueError("No regions matched the selected filters.")
 
     is_scaling = x_field in _SCALING_X_FIELDS
+    if loglog and not is_scaling:
+        raise ValueError(
+            "A log-log speedup plot needs a numeric scaling x field "
+            f"({', '.join(sorted(_SCALING_X_FIELDS))}), not {x_field!r}.",
+        )
     x_per_reader = [_speedup_x_value(run, x_field) for run in runs]
 
     if is_scaling:
         x_keys = sorted({int(value) for value in x_per_reader})
     else:
         x_keys = list(dict.fromkeys(x_per_reader))
+    if loglog and x_keys[0] <= 0:
+        raise ValueError(f"A log-log speedup plot needs {x_field} > 0.")
 
     if verbose:
         print(
@@ -160,6 +188,7 @@ def plot_speedup(
     hover_enabled = backend == "plotly"
     plotted = 0
     data_rows = []
+    all_speedups = []
 
     for idx, region_name in enumerate(region_names):
         region_values = duration_samples[region_name]
@@ -191,6 +220,7 @@ def plot_speedup(
             continue
 
         plotted += 1
+        all_speedups.extend(speedups)
         line_hover = None
         if hover_enabled:
             line_hover = _scaling_hover_texts(
@@ -232,7 +262,10 @@ def plot_speedup(
                 {
                     "points": points,
                     "colors": colors_map,
-                    "options": _scaling_options(x_field, baseline_key),
+                    "options": {
+                        **_scaling_options(x_field, baseline_key),
+                        **({"loglog": True} if loglog else {}),
+                    },
                 },
                 plot="speedup",
             )
@@ -252,7 +285,16 @@ def plot_speedup(
             linewidth=1.5,
             label="Ideal scaling",
         )
-        canvas.set_xticks(x_line)
+        if loglog:
+            canvas.set_xscale("log")
+            canvas.set_yscale("log")
+            canvas.set_xticks(x_line, labels=[str(key) for key in x_keys])
+            y_ticks = _powers_of_two(
+                all_speedups + [1.0, x_keys[-1] / baseline_key],
+            )
+            canvas.set_yticks(y_ticks, labels=[_power_of_two_label(t) for t in y_ticks])
+        else:
+            canvas.set_xticks(x_line)
     else:
         canvas.set_xticks(list(range(len(x_keys))), labels=[str(key) for key in x_keys])
 

@@ -800,6 +800,14 @@ function scalingKind(payload, options) {
   );
 }
 
+/** The powers of two spanning the positive `values`, as base-2 log ticks. */
+function powersOfTwo(values) {
+  if (!values.length) return undefined;
+  const low = Math.floor(Math.log2(Math.min(...values)));
+  const high = Math.ceil(Math.log2(Math.max(...values)));
+  return Array.from({ length: high - low + 1 }, (_, i) => 2 ** (low + i));
+}
+
 /** Build a scaling curve: speedup, weak scaling, or parallel efficiency. */
 export function buildSpeedupFigure(payload, options = {}) {
   const { theme, baseLayout, axis } = palette(options);
@@ -853,14 +861,28 @@ export function buildSpeedupFigure(payload, options = {}) {
       line: { color: theme.neutral, dash: "dash" },
       hoverinfo: "skip",
     });
+  // Base-2 log-log axes: ideal scaling becomes the diagonal, and a wide
+  // range of resources stays readable. Only for numeric x values.
+  const loglog =
+    numeric && (options.loglog ?? payload.options?.loglog ?? false);
+  const yaxis = loglog
+    ? axis({
+        title: kind.title,
+        type: "log",
+        tickvals: powersOfTwo(
+          data.flatMap((trace) => trace.y).filter((y) => y > 0),
+        ),
+      })
+    : axis({ title: kind.title, rangemode: "tozero" });
   const layout = baseLayout({
     height: 420,
     showlegend: data.length > 1,
     xaxis: axis({
       title: payload.options?.x_label ?? xField,
       tickvals: xValues,
+      ...(loglog ? { type: "log" } : {}),
     }),
-    yaxis: axis({ title: kind.title, rangemode: "tozero" }),
+    yaxis,
   });
   return { data, layout: withEmptyState(layout, points.length > 0) };
 }
