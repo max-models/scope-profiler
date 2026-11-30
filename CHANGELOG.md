@@ -4,6 +4,12 @@
 
 ### Added
 
+- `scope-profiler waits` (`scope_profiler.mpi_waits`) splits each rank's MPI time into
+  waiting for a late partner and transfer, and charges the waiting to the rank that arrived
+  last and the innermost region it was in: collectives are matched across ranks by
+  communicator and order, blocking receives and the waits of `irecv`s with their sends (late
+  sender), and the clocks of different nodes are aligned on the exits of barriers and
+  allreduces.
 - `scope-profiler scaling-model` (`scope_profiler.scaling_model`) fits each region's time over
   the run size of a scaling series with one Extra-P-style term, `c0 + c1 * p^i * log2(p)^j`,
   chosen by leave-one-out prediction error, and reports the predicted time at larger runs,

@@ -757,6 +757,57 @@ region, `c0 / t(p_min)`. Three run sizes are the minimum; with five or more the
 choice of model means something. From Python:
 `scope_profiler.scaling_model.scaling_models(runs)` returns the same as `--json`.
 
+## `scope-profiler waits`
+
+The imbalance charts show that ranks wait in MPI; `waits` says why. It splits
+every rank's time in each MPI call into **waiting** for the last partner to
+arrive, which no faster network would save, and **transfer**, then charges the
+waiting to the rank that arrived late and to the region it was in (the
+innermost one) while the others waited.
+
+```text
+usage: scope-profiler waits [-h] [--align {auto,none,collectives}] [--top N]
+                            [--json]
+                            file
+```
+
+| Flag      | Description                                                                |
+| --------- | -------------------------------------------------------------------------- |
+| `file`    | A profile with MPI regions, recorded with `profile_mpi_comm` / `profile_mpi_calls=True` or the C++ wrappers |
+| `--align` | Clock alignment: `none` (the timestamps as recorded, right on one node), `collectives` (every rank lined up on the exits of barriers and allreduces) or `auto` (default: align when the run used more than one node) |
+| `--top`   | Rows of the blame and rank tables (default 10)                             |
+| `--json`  | Print the analysis as JSON                                                 |
+
+```text
+Who the others waited for
+  ╭─────────────┬───────────────────┬──────────────────────┬──────────────────┬─────────╮
+  │ late rank   │ in region         │ caused waiting [s]   │ of all waiting   │ waits   │
+  ├─────────────┼───────────────────┼──────────────────────┼──────────────────┼─────────┤
+  │ 2           │ push              │ 0.274921             │ 84.6%            │ 15      │
+  │ 0           │ (outside regions) │ 0.0254766            │ 7.8%             │ 5       │
+  ╰─────────────┴───────────────────┴──────────────────────┴──────────────────┴─────────╯
+```
+
+How the calls are matched:
+
+- **Collectives**: the k-th call of an operation on a communicator (and root)
+  is matched across the ranks that make it. In barrier, allreduce, allgather
+  and alltoall everyone waits for the last rank to arrive; in bcast and scatter
+  the others wait for the root; in reduce and gather the root waits for the
+  last contribution.
+- **Point to point**: a blocking `recv`, or the `wait` of an `irecv`, from a
+  known source with a known tag is matched with that source's send to this rank
+  with that tag, in order (MPI's non-overtaking rule), and waits until the
+  sender enters its send (a late sender). Receives from any source or with any
+  tag are counted as transfer.
+
+On one node every rank reads the same monotonic clock. Across nodes the clocks
+differ by an unknown offset, estimated per rank as the median difference of its
+barrier and allreduce exits to the lowest rank's, which all ranks leave together
+up to the latency of the last message. `(outside regions)` is time the late
+rank spent in no region: instrument more of the step to name it. From Python:
+`scope_profiler.mpi_waits.analyse_mpi_waits(results)`.
+
 ## `scope-profiler check`
 
 Use `check` in CI to fail when a candidate exceeds a performance budget:
