@@ -4,6 +4,10 @@
 
 ### Added
 
+- `scope-profiler import-timers` (`scope_profiler.flat_timers`) reads the flat timer reports
+  a code prints - per-section totals and call counts, one file per rank, in blocks per
+  iteration - into an aggregate HDF5 profile, so `inspect`, `diff`, `check`, `report` and the
+  scaling charts compare that code's runs; `--from-iteration` leaves out a warm-up.
 - `plot speedup --loglog` (and `loglog=True` in `plot_speedup`) draws the speedup on base-2
   log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and runs over
   a wide range of resources stay readable; `export plot-data --loglog` records it in the JSON,

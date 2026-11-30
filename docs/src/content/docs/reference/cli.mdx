@@ -746,6 +746,55 @@ exit code is 1 only when it was named with `--import`). In Python,
 `sp.opt_in_tags()` returns the same tag-to-regions map for whatever is
 imported.
 
+## `scope-profiler import-timers`
+
+Bring another code's own timers into scope-profiler. Many simulation codes keep a
+flat map of section timers - a running total and a call count per section - and
+print it every so many iterations, one file per MPI rank:
+
+```text
+iteration = 100
+Section `push` : 1.25 s. called 400 times or 3.125 ms/call
+Section `field solve` : 0.5 s. called 400 times or 1.25 ms/call
+
+iteration = 200
+...
+```
+
+`import-timers` sums the blocks of each file and writes one HDF5 profile, so
+`inspect`, `diff` (also over globs of repeated runs), `check`, `report` and the
+scaling charts work on the code's runs as on any other profile.
+
+```text
+usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
+                                    [--from-iteration N] [-q]
+                                    inputs [inputs ...]
+```
+
+| Flag               | Description                                                              |
+| ------------------ | ------------------------------------------------------------------------ |
+| `inputs`           | Timer files, and/or directories whose files are named `<stem>_<rank>` (an extension is allowed, e.g. `timer_3`, `timers_00003.txt`); the number is the file's rank, and a single file without one is rank 0 |
+| `-o`, `--output`   | HDF5 file to write (default: `profiling_data.h5`)                        |
+| `--label`          | Name of the run in summaries, charts and exports (default: the output file's stem) |
+| `--from-iteration` | Leave out the blocks headed by an iteration before `N`, e.g. a warm-up; blocks without an `iteration = N` header are always kept |
+| `-q`, `--quiet`    | Do not print the summary table                                           |
+
+```bash
+scope-profiler import-timers timer/ -o baseline.h5
+scope-profiler import-timers timer/ -o candidate.h5 --from-iteration 100
+scope-profiler diff baseline.h5 candidate.h5
+```
+
+A flat timer measures totals and call counts only, so the profile is stored in
+the aggregate layout: it has no timeline (no Gantt chart, flame chart or
+stacked durations), the minimum and maximum call durations are the mean, and
+each section's whole time counts as exclusive, since the timers do not record
+how sections nest. Totals, call counts, means, rank imbalance, speedups and
+region diffs are exact. The whole-run line of `diff` needs the run's wall time,
+which flat timers do not record. From Python:
+`scope_profiler.flat_timers.load_flat_timers("timer/")` returns the
+`ProfilingResults` directly.
+
 ## `scope-profiler plot`
 
 Post-process one or more HDF5 profiling files and render a named plot or plot

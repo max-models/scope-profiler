@@ -63,6 +63,10 @@ The subcommands:
   native run post-processes exactly like a Python one. Reads both the ``.spt``
   trace and the ``.h5`` a C build compiled with HDF5 writes directly. See
   ``scope_profiler.native_trace``.
+- ``scope-profiler import-timers timer/ -o out.h5`` - reads the flat timer
+  reports another code prints (per-section totals and call counts, one file
+  per rank) into a profile that ``inspect``, ``diff`` and ``report`` take.
+  See ``scope_profiler.flat_timers``.
 - ``scope-profiler native-lines profile_rank00000.sps`` - prints the hottest
   source lines of each C region from a sampled run (``sp_start_sampling()``).
   See ``scope_profiler.native_samples``.
@@ -744,6 +748,70 @@ def _import_fortran(argv):
     return 0
 
 
+def _import_timers(argv):
+    """Handle ``scope-profiler import-timers``: flat timer reports -> HDF5."""
+    from scope_profiler.flat_timers import FlatTimerFormatError, convert_flat_timers
+
+    parser = argparse.ArgumentParser(
+        prog="scope-profiler import-timers",
+        description=(
+            "Convert the flat timer reports a code prints - lines "
+            "'Section `NAME` : SECONDS s. called N times ...', in blocks headed "
+            "'iteration = N', one file per rank named <stem>_<rank> - into a "
+            "scope-profiler HDF5 file. The blocks are summed. Flat timers keep "
+            "totals and call counts only: the profile has no timeline, and its "
+            "minimum and maximum call durations are the mean."
+        ),
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        help="timer files and/or directories holding files named <stem>_<rank>",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="profiling_data.h5",
+        help="HDF5 file to write (default: profiling_data.h5)",
+    )
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="name for the run in summaries, charts and exports",
+    )
+    parser.add_argument(
+        "--from-iteration",
+        type=int,
+        default=None,
+        metavar="N",
+        help="leave out the blocks of iterations before N, e.g. a warm-up",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="do not print the summary table",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        path = convert_flat_timers(
+            args.inputs,
+            args.output,
+            label=args.label,
+            min_iteration=args.from_iteration,
+        )
+    except FlatTimerFormatError as exc:
+        parser.error(str(exc))
+
+    if not args.quiet:
+        from scope_profiler.h5reader import read_h5
+
+        read_h5(path).print_summary()
+        print(f"\nwrote {path}")
+    return 0
+
+
 def _native_lines(argv):
     """Handle ``scope-profiler native-lines``: sampled addresses -> source lines."""
     from scope_profiler.native_samples import (
@@ -816,6 +884,7 @@ _COMMANDS = {
     "tags": _tags,
     "benchmark": _benchmark,
     "import-native": _import_fortran,
+    "import-timers": _import_timers,
     "native-lines": _native_lines,
     "jobs": _jobs,
 }
@@ -914,6 +983,12 @@ def main(argv=None):
         add_help=False,
         help="Merge C/Fortran API per-rank output into one HDF5 file "
         "(see `scope-profiler import-native --help`)",
+    )
+    subparsers.add_parser(
+        "import-timers",
+        add_help=False,
+        help="Convert a code's flat timer reports into one HDF5 file "
+        "(see `scope-profiler import-timers --help`)",
     )
     subparsers.add_parser(
         "native-lines",
