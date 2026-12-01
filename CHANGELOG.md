@@ -4,6 +4,8 @@
 
 ### Added
 
+- Guide "Where to optimise": time per unit of work, scaling models, MPI waits and what-if,
+  each on a small run.
 - Time per unit of work from native code: `sp_work(amount)` in C (`sp::work` in C++,
   `sp_profiler_work` for an explicit context) and `sp_work(id, amount)` in Fortran report the
   work of the open call. Trace format version 3 carries it (8 bytes per call, only for the
