@@ -30,6 +30,9 @@ EXPECTED_TOOLS = {
     "plot_profile",
     "run_benchmark",
     "compare_benchmarks",
+    "what_if",
+    "mpi_waits",
+    "scaling_model",
 }
 
 

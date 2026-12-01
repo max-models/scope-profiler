@@ -4,6 +4,8 @@
 
 ### Added
 
+- MCP tools `what_if`, `mpi_waits` and `scaling_model`, thin wrappers over the analyses of the
+  same names, so an agent picks its next target by the whole run's predicted saving.
 - `scope-profiler what-if` (`scope_profiler.what_if`) predicts how much the whole run saves
   when a region is made faster (or removed), by replaying every rank's recorded timeline with
   its MPI dependencies (collectives, roots, late senders); next to the naive estimate, it

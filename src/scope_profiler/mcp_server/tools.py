@@ -18,6 +18,7 @@ parse a table.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -513,3 +514,80 @@ def plot_profile(
         raise ToolError(f"Plot was not generated for plot_type={plot_type!r}.")
 
     return {"plot_type": plot_type, "backend": backend, "paths": paths}
+
+
+def what_if(
+    file_path: str,
+    regions: list[str] | None = None,
+    factor: float = 2.0,
+    top_n: int | None = 10,
+) -> dict:
+    """Predict the whole run's saving when each region is made faster.
+
+    Delegates to :func:`scope_profiler.what_if.what_if`: the recorded ranks
+    are replayed with their MPI dependencies and one region sped up at a
+    time, so a region the other ranks do not wait for saves nothing.
+    """
+    from scope_profiler.what_if import what_if as _what_if
+
+    results = _read_profile(file_path)
+    try:
+        result = _what_if(
+            results,
+            regions=regions,
+            factor=math.inf if not factor else float(factor),
+            top=top_n or None,
+        )
+    except (KeyError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+    if math.isinf(result["factor"]):
+        # Strict JSON has no infinity: 0 is how a caller asks for removal.
+        result["factor"] = 0
+    return result
+
+
+def mpi_waits(file_path: str, top_n: int | None = 10) -> dict:
+    """Split MPI time into waiting and transfer and name who was late.
+
+    Delegates to :func:`scope_profiler.mpi_waits.analyse_mpi_waits`.
+    """
+    from scope_profiler.mpi_waits import analyse_mpi_waits
+
+    analysis = analyse_mpi_waits(_read_profile(file_path))
+    if top_n:
+        analysis["blame"] = analysis["blame"][:top_n]
+    # JSON object keys must be strings.
+    analysis["ranks"] = {str(rank): value for rank, value in analysis["ranks"].items()}
+    analysis["offsets"] = {
+        str(rank): value for rank, value in analysis["offsets"].items()
+    }
+    return analysis
+
+
+def scaling_model(
+    paths: list[str],
+    x_field: str = "num_ranks",
+    predict: list[float] | None = None,
+    metric: str = "max",
+    top_n: int | None = 8,
+) -> dict:
+    """Fit per-region scaling models to a series of runs and predict larger ones.
+
+    Delegates to :func:`scope_profiler.scaling_model.scaling_models`.
+    """
+    from scope_profiler.scaling_model import _run_size, scaling_models
+
+    runs = [_read_summary_profile(path) for path in _paths(paths)]
+    try:
+        if not predict:
+            largest = max(_run_size(run, x_field) for run in runs)
+            predict = [2 * largest, 4 * largest, 16 * largest]
+        return scaling_models(
+            runs,
+            x_field=x_field,
+            metric=metric,
+            predict=predict,
+            top=top_n or None,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc

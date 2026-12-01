@@ -175,6 +175,31 @@ clear tool error rather than a partial result. `script_args` are passed
 through as a plain argument list (no shell involved), matching how
 `ProfileManager.run_script` already works.
 
+### `what_if`
+
+Predicts how much the whole run saves when a region is made `factor` times
+faster (`0` removes it), by replaying the recorded ranks with their MPI
+dependencies - the same as [`scope-profiler what-if`](/scope-profiler/reference/cli/#scope-profiler-what-if).
+Use it to choose the next optimisation target: `regions` is sorted by `saved`,
+and a region the other ranks do not wait for is predicted to save nothing
+however large its `naive` estimate.
+
+### `mpi_waits`
+
+Splits each rank's MPI time into waiting for a late partner and transfer, and
+names the late rank and the region it was in (`blame`), as
+[`scope-profiler waits`](/scope-profiler/reference/cli/#scope-profiler-waits)
+does. Much waiting points at load balance, much transfer at communication.
+
+### `scaling_model`
+
+Fits each region's time over the run size of a scaling series (three or more
+profiles) and predicts larger runs, as
+[`scope-profiler scaling-model`](/scope-profiler/reference/cli/#scope-profiler-scaling-model)
+does: per region a `formula`, `serial_fraction` and `predictions`, plus the
+`crossover` where another region becomes the most expensive and the
+`efficiency_limit` of the whole run.
+
 ### `plot_profile` (optional)
 
 Renders one figure (`gantt`, `flame_chart`, `flame_graph`, `durations`,
