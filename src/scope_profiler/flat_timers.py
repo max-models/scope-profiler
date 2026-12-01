@@ -153,11 +153,11 @@ def _rank_of(path: Path, fallback: int) -> int:
     return int(match["rank"]) if match else fallback
 
 
-def _aggregate(seconds: float, calls: int) -> dict:
+def _aggregate(seconds: float, calls: int, work_per_call: float | None = None) -> dict:
     """The aggregate statistics of one section on one rank, in nanoseconds."""
     total = round(seconds * NS_PER_SECOND)
     mean = round(total / calls) if calls else 0
-    return {
+    stats = {
         "count": calls,
         "total": total,
         # A flat timer keeps no per-call durations: the mean stands in for both.
@@ -165,12 +165,16 @@ def _aggregate(seconds: float, calls: int) -> dict:
         "maximum": mean,
         "exclusive": total,
     }
+    if work_per_call is not None:
+        stats["work"] = float(work_per_call) * calls
+    return stats
 
 
 def load_flat_timers(
     inputs: str | Path | Iterable[str | Path],
     label: str | None = None,
     min_iteration: int | None = None,
+    work: dict[str, float] | None = None,
 ):
     """Read flat timer reports into the standard post-processing API.
 
@@ -183,6 +187,11 @@ def load_flat_timers(
         Name for the run in summaries, charts and exports.
     min_iteration : int, optional
         Leave out the blocks of earlier iterations (see :func:`read_flat_timers`).
+    work : dict, optional
+        Section name -> the work one call of it does on one rank (particles
+        pushed, cells updated), for its time per unit of work. A flat timer
+        does not record it, so it is given here; the section's work on a rank
+        is this times its calls there.
 
     Returns
     -------
@@ -199,6 +208,7 @@ def load_flat_timers(
     from scope_profiler.region import Region
     from scope_profiler.results import ProfilingResults
 
+    work = work or {}
     paths = find_timer_files(inputs)
     per_region: dict[str, dict[int, Region]] = {}
     seen: dict[int, Path] = {}
@@ -214,7 +224,7 @@ def load_flat_timers(
             per_region.setdefault(name, {})[rank] = Region(
                 np.empty(0, dtype=np.int64),
                 np.empty(0, dtype=np.int64),
-                aggregate=_aggregate(seconds, calls),
+                aggregate=_aggregate(seconds, calls, work.get(name)),
             )
 
     metadata = {"source": "flat_timers", "num_ranks": len(seen)}
@@ -222,6 +232,11 @@ def load_flat_timers(
         metadata["label"] = label
     if min_iteration is not None:
         metadata["min_iteration"] = min_iteration
+    missing = sorted(set(work) - set(per_region))
+    if missing:
+        raise FlatTimerFormatError(
+            f"--work names section(s) the timers do not have: {', '.join(missing)}",
+        )
     return ProfilingResults(
         {
             name: MPIRegion(name=name, regions=dict(sorted(ranks.items())))
@@ -277,6 +292,7 @@ def convert_flat_timers(
     output_path: str | Path,
     label: str | None = None,
     min_iteration: int | None = None,
+    work: dict[str, float] | None = None,
 ) -> Path:
     """Convert flat timer reports into a scope-profiler HDF5 file.
 
@@ -290,6 +306,8 @@ def convert_flat_timers(
         Name for the run; defaults to the output file's stem.
     min_iteration : int, optional
         Leave out the blocks of earlier iterations.
+    work : dict, optional
+        Section name -> work per call and rank (see :func:`load_flat_timers`).
 
     Returns
     -------
@@ -302,6 +320,7 @@ def convert_flat_timers(
             inputs,
             label=label or output_path.stem,
             min_iteration=min_iteration,
+            work=work,
         ),
         output_path,
     )

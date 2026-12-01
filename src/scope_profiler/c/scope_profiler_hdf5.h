@@ -351,6 +351,43 @@ static int sp_h5_write_metadata(sp_h5_context *context, int rank, int64_t start_
 
 /* Write one rank's schema-2 profile. `regions`/`counts` describe only the
  * regions with at least one completed call, in id order. */
+/* The event_metadata cell of one region: a JSON list with one object per
+ * call, {"work": x} for a call that reported work and {} otherwise, or "[]"
+ * when no call did. Returns a malloc'd string, or NULL when out of memory. */
+static char *sp_h5_work_metadata(const sp_region_t *region, int64_t count)
+{
+    char *text;
+    size_t used = 0;
+    size_t size;
+    int64_t i;
+
+    if (region->work == NULL || count == 0) {
+        return strdup("[]");
+    }
+    /* Enough for ", {\"work\": " + a %.17g double + "}" per call. */
+    size = (size_t)count * 48 + 3;
+    text = (char *)malloc(size);
+    if (text == NULL) {
+        return NULL;
+    }
+    text[used++] = '[';
+    for (i = 0; i < count; ++i) {
+        if (i > 0) {
+            text[used++] = ',';
+            text[used++] = ' ';
+        }
+        if (isnan(region->work[i]) || isinf(region->work[i])) {
+            used += (size_t)snprintf(text + used, size - used, "{}");
+        } else {
+            used += (size_t)snprintf(
+                text + used, size - used, "{\"work\": %.17g}", region->work[i]);
+        }
+    }
+    text[used++] = ']';
+    text[used] = '\0';
+    return text;
+}
+
 static int sp_h5_write_profile(
     sp_h5_context *context,
     sp_profiler *profiler,
@@ -470,6 +507,34 @@ static int sp_h5_write_profile(
         strings[i] = "[]";
     }
     failed |= sp_h5_write_dataset(index_group, "tags", context->string_type, rows, strings);
+
+    /* Per-call metadata, as the Python writer stores it: here only the work
+     * sp_work() reported. */
+    {
+        char **cells = (char **)calloc(rows > 0 ? (size_t)rows : 1, sizeof(*cells));
+
+        if (cells == NULL) {
+            profiler->last_error = SP_ERR_NO_MEMORY;
+            failed = 1;
+            goto cleanup;
+        }
+        for (i = 0; i < num_regions && !failed; ++i) {
+            cells[i] = sp_h5_work_metadata(regions[i], counts[i]);
+            if (cells[i] == NULL) {
+                profiler->last_error = SP_ERR_NO_MEMORY;
+                failed = 1;
+            }
+            strings[i] = cells[i];
+        }
+        if (!failed) {
+            failed |= sp_h5_write_dataset(
+                index_group, "event_metadata", context->string_type, rows, strings);
+        }
+        for (i = 0; i < num_regions; ++i) {
+            free(cells[i]);
+        }
+        free(cells);
+    }
 
     for (i = 0; i < num_regions; ++i) {
         sp_h5_summarize(regions[i]->start_times, regions[i]->end_times, counts[i], &summaries[i]);

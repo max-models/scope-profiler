@@ -171,6 +171,13 @@ public:
     LikwidSession &operator=(const LikwidSession &) = delete;
 };
 
+/* Report the work done by the innermost open call (particles, cells,
+ * unknowns), for the region's time per unit of work: sp_work(). */
+inline int work(double amount) noexcept
+{
+    return sp_work(amount);
+}
+
 /* Register a worker thread with LIKWID before it enters marker scopes. It is
  * an inline no-op unless native LIKWID support is enabled. */
 inline void likwid_thread_init() noexcept

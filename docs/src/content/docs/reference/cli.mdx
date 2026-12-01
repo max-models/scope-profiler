@@ -953,7 +953,8 @@ scaling charts work on the code's runs as on any other profile.
 
 ```text
 usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
-                                    [--from-iteration N] [-q]
+                                    [--from-iteration N]
+                                    [--work SECTION=N [SECTION=N ...]] [-q]
                                     inputs [inputs ...]
 ```
 
@@ -963,6 +964,7 @@ usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
 | `-o`, `--output`   | HDF5 file to write (default: `profiling_data.h5`)                        |
 | `--label`          | Name of the run in summaries, charts and exports (default: the output file's stem) |
 | `--from-iteration` | Leave out the blocks headed by an iteration before `N`, e.g. a warm-up; blocks without an `iteration = N` header are always kept |
+| `--work`           | The work one call of a section does on one rank, e.g. `push=1e6` for a million particles per step, for the section's [time per unit of work](#time-per-unit-of-work) |
 | `-q`, `--quiet`    | Do not print the summary table                                           |
 
 ```bash

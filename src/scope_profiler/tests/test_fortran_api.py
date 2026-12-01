@@ -999,3 +999,43 @@ end program allocation_errors
     assert data.end_times[0] >= data.end_times.max()
     assert data.source_file == "r.f90"
     assert data.source_lineno == 20
+
+
+def test_work_is_written_per_call(tmp_path):
+    executable = build(
+        tmp_path,
+        """
+program work
+   use scope_profiler
+   use, intrinsic :: iso_fortran_env, only: real64
+   implicit none
+   integer :: push, idle, i, code
+   call sp_init('trace')
+   call sp_work(1, 1.0_real64, stat=code)
+   if (code /= SP_ERR_INVALID_ARGUMENT) stop 1
+   push = sp_region('push')
+   idle = sp_region('idle')
+   call sp_work(push, 1.0_real64, stat=code)
+   if (code /= SP_ERR_UNMATCHED_END) stop 2
+   ! Past the initial capacity, so the work buffer grows with the others.
+   do i = 1, 1500
+      call sp_begin(push)
+      if (mod(i, 2) == 1) call sp_work(push, real(i, real64))
+      call sp_end(push)
+   end do
+   call sp_begin(idle)
+   call sp_end(idle)
+   call sp_finalize(stat=code)
+   if (code /= SP_OK) stop 3
+   call sp_work(push, 1.0_real64, stat=code)
+   if (code /= SP_ERR_INACTIVE) stop 4
+end program work
+""",
+    )
+    run(executable, tmp_path)
+
+    _, regions = read_trace(tmp_path / "trace_rank00000.spt")
+    work = regions["push"].work
+    assert len(work) == 1500
+    assert work[0] == 1.0 and np.isnan(work[1]) and work[1498] == 1499.0
+    assert regions["idle"].work is None

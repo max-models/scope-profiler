@@ -4,6 +4,13 @@
 
 ### Added
 
+- Time per unit of work from native code: `sp_work(amount)` in C (`sp::work` in C++,
+  `sp_profiler_work` for an explicit context) and `sp_work(id, amount)` in Fortran report the
+  work of the open call. Trace format version 3 carries it (8 bytes per call, only for the
+  regions that report it; versions 1 and 2 stay readable), the C HDF5 output stores it as
+  per-call metadata, and `import-native` and `finalize(native_traces=...)` keep it.
+  `import-timers --work SECTION=N` gives a code's flat timers the work per call, stored in a
+  new optional `aggregate_work` column of the aggregate layout.
 - MCP tools `what_if`, `mpi_waits` and `scaling_model`, thin wrappers over the analyses of the
   same names, so an agent picks its next target by the whole run's predicted saving.
 - `scope-profiler what-if` (`scope_profiler.what_if`) predicts how much the whole run saves

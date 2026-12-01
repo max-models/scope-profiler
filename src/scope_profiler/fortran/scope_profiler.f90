@@ -23,6 +23,10 @@
 !!     end do
 !!     call sp_finalize()
 !!
+!! `call sp_work(solve, n_cells)` inside an open call reports the work that
+!! call did (cells, particles, unknowns), so scope-profiler shows the region's
+!! time per unit of work next to its time.
+!!
 !! `sp_begin_name("solve")` / `sp_end_name("solve")` exist for convenience but
 !! look the name up on every call; prefer the handle form in hot loops.
 !!
@@ -34,14 +38,15 @@
 !! preprocessor and no platform flags.
 module scope_profiler
    use, intrinsic :: iso_c_binding, only: c_int, c_long
-   use, intrinsic :: iso_fortran_env, only: int32, int64, error_unit
+   use, intrinsic :: iso_fortran_env, only: int32, int64, real64, error_unit
+   use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    implicit none
    private
 
    public :: sp_init, sp_region, sp_begin, sp_end
    public :: sp_begin_name, sp_end_name, sp_finalize
    public :: sp_num_calls, sp_now_ns, sp_is_active
-   public :: sp_flush, sp_reset, sp_get_region_stats
+   public :: sp_flush, sp_reset, sp_get_region_stats, sp_work
 
    integer, parameter, public :: SP_OK = 0, SP_ERR_INACTIVE = 1, SP_ERR_NO_CLOCK = 2
    integer, parameter, public :: SP_ERR_NO_MEMORY = 3, SP_ERR_IO = 4
@@ -59,7 +64,7 @@ module scope_profiler
 
    !> Trace format written by sp_finalize; keep in step with native_trace.py.
    character(len=8), parameter :: SP_MAGIC = "SCOPEPRF"
-   integer(int32), parameter :: SP_FORMAT_VERSION = 2
+   integer(int32), parameter :: SP_FORMAT_VERSION = 3
 
    !> Initial slots per region; the buffers double from here as needed.
    integer, parameter :: SP_INITIAL_CAPACITY = 1024
@@ -73,6 +78,8 @@ module scope_profiler
       integer(int32) :: source_line = -1
       integer(int64), allocatable :: start_times(:)
       integer(int64), allocatable :: end_times(:)
+      real(real64), allocatable :: work(:)  !< work per call, NaN if none
+      logical :: has_work = .false.        !< whether sp_work was called
       integer(int64) :: ptr = 0            !< slots used
       integer(int64) :: capacity = 0
       integer(int64) :: num_calls = 0
@@ -268,9 +275,11 @@ contains
             bigger(i)%open_slots = regions(i)%open_slots
             bigger(i)%depth = regions(i)%depth
             bigger(i)%skipped_depth = regions(i)%skipped_depth
+            bigger(i)%has_work = regions(i)%has_work
             call move_alloc(regions(i)%source_file, bigger(i)%source_file)
             call move_alloc(regions(i)%start_times, bigger(i)%start_times)
             call move_alloc(regions(i)%end_times, bigger(i)%end_times)
+            call move_alloc(regions(i)%work, bigger(i)%work)
          end do
          call move_alloc(bigger, regions)
       end if
@@ -345,7 +354,35 @@ contains
       regions(id)%open_slots(regions(id)%depth) = slot
       regions(id)%start_times(slot) = now
       regions(id)%end_times(slot) = -1_int64
+      regions(id)%work(slot) = ieee_value(0.0_real64, ieee_quiet_nan)
    end subroutine sp_begin
+
+   !> Report the work done by the innermost open call of a region (cells,
+   !! particles, unknowns), for its time per unit of work. Calling it again
+   !! before sp_end replaces the value.
+   subroutine sp_work(id, amount, stat, errmsg)
+      integer, intent(in) :: id
+      real(real64), intent(in) :: amount
+      integer, intent(out), optional :: stat
+      character(len=*), intent(out), optional :: errmsg
+
+      if (present(stat)) stat = SP_OK
+      if (present(errmsg)) errmsg = ''
+      if (.not. active) then
+         call report(SP_ERR_INACTIVE, 'profiler is inactive', stat, errmsg)
+         return
+      end if
+      if (id < 1 .or. id > n_regions) then
+         call report(SP_ERR_INVALID_ARGUMENT, 'invalid region handle', stat, errmsg)
+         return
+      end if
+      if (regions(id)%depth <= 0) then
+         call report(SP_ERR_UNMATCHED_END, 'sp_work outside an open call of the region', stat, errmsg)
+         return
+      end if
+      regions(id)%work(regions(id)%open_slots(regions(id)%depth)) = amount
+      regions(id)%has_work = .true.
+   end subroutine sp_work
 
    !> Leave a region. No statistics are accumulated on this hot path.
    subroutine sp_end(id, stat, errmsg)
@@ -476,6 +513,7 @@ contains
       do i = 1, n_regions
          regions(i)%ptr = 0
          regions(i)%num_calls = 0
+         regions(i)%has_work = .false.
       end do
    end subroutine sp_reset
 
@@ -488,22 +526,26 @@ contains
       integer :: ios
       integer(int64) :: capacity, used
       integer(int64), allocatable :: starts(:), ends(:)
+      real(real64), allocatable :: work(:)
 
       stat = SP_OK
       errmsg = ''
       capacity = max(int(SP_INITIAL_CAPACITY, int64), 2_int64*regions(id)%capacity)
-      allocate (starts(capacity), ends(capacity), stat=ios, errmsg=errmsg)
+      allocate (starts(capacity), ends(capacity), work(capacity), stat=ios, errmsg=errmsg)
       if (ios /= 0) then
          stat = SP_ERR_NO_MEMORY
          return
       end if
       used = regions(id)%ptr
+      work = ieee_value(0.0_real64, ieee_quiet_nan)
       if (used > 0) then
          starts(1:used) = regions(id)%start_times(1:used)
          ends(1:used) = regions(id)%end_times(1:used)
+         work(1:used) = regions(id)%work(1:used)
       end if
       call move_alloc(starts, regions(id)%start_times)
       call move_alloc(ends, regions(id)%end_times)
+      call move_alloc(work, regions(id)%work)
       regions(id)%capacity = capacity
    end subroutine grow
 
@@ -516,6 +558,7 @@ contains
       integer :: unit, i, ios, close_ios, name_len, source_len
       integer(int64) :: written_regions, completed, j, k, max_calls, expected_size, actual_size
       integer(int64), allocatable :: starts(:), ends(:)
+      real(real64), allocatable :: works(:)
       character(len=512) :: message, close_message
 
       call report(SP_OK, '', stat, errmsg)
@@ -531,7 +574,7 @@ contains
          max_calls = max(max_calls, completed)
       end do
       ! Scratch allocation happens before opening/truncating the output.
-      allocate (starts(max_calls), ends(max_calls), stat=ios, errmsg=message)
+      allocate (starts(max_calls), ends(max_calls), works(max_calls), stat=ios, errmsg=message)
       if (ios /= 0) then
          call report(SP_ERR_NO_MEMORY, trim(message), stat, errmsg)
          return
@@ -552,6 +595,7 @@ contains
                k = k + 1
                starts(k) = regions(i)%start_times(j)
                ends(k) = regions(i)%end_times(j)
+               works(k) = regions(i)%work(j)
             end do
             if (k == 0) cycle
             name_len = len_trim(regions(i)%name)
@@ -566,6 +610,15 @@ contains
             end if
             expected_size = expected_size + 20_int64 + name_len + source_len + 16_int64*k
             write (unit, iostat=ios, iomsg=message) regions(i)%source_line, k, starts(1:k), ends(1:k)
+            if (ios /= 0) exit
+            ! Version 3: whether the calls reported work, then that work.
+            if (regions(i)%has_work) then
+               expected_size = expected_size + 4_int64 + 8_int64*k
+               write (unit, iostat=ios, iomsg=message) 1_int32, works(1:k)
+            else
+               expected_size = expected_size + 4_int64
+               write (unit, iostat=ios, iomsg=message) 0_int32
+            end if
             if (ios /= 0) exit
          end do
       end if

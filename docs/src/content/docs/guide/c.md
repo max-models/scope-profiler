@@ -332,6 +332,28 @@ target_link_libraries(simulation PRIVATE scope-profiler::cpp)
 The same targets work through `FetchContent_MakeAvailable(scope-profiler)`.
 See `examples/cmake/` for both the installed-package and FetchContent paths.
 
+## Time per unit of work
+
+`sp_work(amount)` reports the work done by the innermost call still open - the
+particles it pushed, the cells it updated - so scope-profiler shows the region's
+total work and its time per unit of work next to its time (the `work` and
+`time/work [s]` columns of `inspect`, `diff --metric per_work`). Runs of
+different sizes, and different codes, then compare per particle-step rather
+than per call:
+
+```c
+sp_begin(push);
+push_particles(particles, n_local);
+sp_work((double)n_local);
+sp_end(push);
+```
+
+A second `sp_work()` before the call ends replaces the value; a call without
+one counts towards neither the work nor its time. It returns
+`SP_ERR_UNMATCHED_END` when no call is open, and `sp_profiler_work()` is the
+explicit-context form. C++: `sp::work(amount)`. Both output formats carry the
+work, and `import-native` and `finalize(native_traces=...)` keep it.
+
 ## Reset, statistics and flushing
 
 `sp_profiler_reset()` discards every recorded call and each region's
@@ -531,12 +553,13 @@ implementation therefore defines `_DARWIN_C_SOURCE` on Apple platforms and
 This is the `.spt` fallback format; a build with HDF5 writes the schema
 described in [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) instead. Compatible with the Fortran
 API's; see [Profiling Fortran code](/scope-profiler/guide/fortran/) for the shared layout.
-16 bytes per recorded call, the same as the Python side. The C API writes
-format version 2, adding an optional source file and line per region (empty
-when a region was registered with `sp_region()` rather than
-`sp_region_at()`). The Fortran API also writes version 2. Legacy version-1
-traces have no source fields. Both versions remain readable from the same
-trace directory, so a mixed C/Fortran run still merges into one profile.
+16 bytes per recorded call, the same as the Python side. The C and Fortran
+APIs write format version 3: version 2 added an optional source file and line
+per region (empty when a region was registered with `sp_region()` rather than
+`sp_region_at()`), version 3 the work of each call (`sp_work()`), 8 more bytes
+per call for the regions that report it. Version-1 traces have no source
+fields. Every version remains readable from the same trace directory, so a
+mixed C/Fortran run still merges into one profile.
 
 ## Line-level sampling
 
