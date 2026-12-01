@@ -77,6 +77,7 @@ SCALAR_PROPERTIES = (
     "has_thread_data",
     "threads",
     "total_await_duration",
+    "work_totals",
 )
 
 

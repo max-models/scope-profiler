@@ -73,6 +73,7 @@ is_configured = ProfileManager.is_configured
 instrument = ProfileManager.instrument
 last_results = ProfileManager.last_results
 metadata = ProfileManager.metadata
+work = ProfileManager.work
 profile_command = ProfileManager.profile_command
 print_timings = ProfileManager.print_timings
 profile_script = ProfileManager.profile_script
@@ -213,6 +214,7 @@ __all__ = [
     "setup_from_env",
     "sniff_profile_format",
     "to_pstats",
+    "work",
     "write_json",
     "write_profile",
     "write_region_statistics_json",

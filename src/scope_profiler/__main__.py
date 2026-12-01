@@ -63,6 +63,15 @@ The subcommands:
   native run post-processes exactly like a Python one. Reads both the ``.spt``
   trace and the ``.h5`` a C build compiled with HDF5 writes directly. See
   ``scope_profiler.native_trace``.
+- ``scope-profiler scaling-model run_np*.h5`` - fits a model of each region's
+  time over the run size of a scaling series and predicts larger runs. See
+  ``scope_profiler.scaling_model``.
+- ``scope-profiler waits profiling_data.h5`` - splits each rank's MPI time
+  into waiting for a late partner and transfer, and names the late rank and
+  the region it was in. See ``scope_profiler.mpi_waits``.
+- ``scope-profiler what-if profiling_data.h5`` - replays the recorded ranks
+  and their MPI dependencies with each region made faster, and ranks the
+  regions by what the whole run would save. See ``scope_profiler.what_if``.
 - ``scope-profiler import-timers timer/ -o out.h5`` - reads the flat timer
   reports another code prints (per-section totals and call counts, one file
   per rank) into a profile that ``inspect``, ``diff`` and ``report`` take.
@@ -615,6 +624,27 @@ def _diff(argv):
     return diff_main(argv)
 
 
+def _scaling_model(argv):
+    """Handle ``scope-profiler scaling-model``: fit per-region scaling models."""
+    from scope_profiler.scaling_model import main as scaling_model_main
+
+    return scaling_model_main(argv)
+
+
+def _waits(argv):
+    """Handle ``scope-profiler waits``: MPI waiting, transfer and blame."""
+    from scope_profiler.mpi_waits import main as waits_main
+
+    return waits_main(argv)
+
+
+def _what_if(argv):
+    """Handle ``scope-profiler what-if``: replay the run with a region sped up."""
+    from scope_profiler.what_if import main as what_if_main
+
+    return what_if_main(argv)
+
+
 def _tags(argv):
     """Handle ``scope-profiler tags``: list the available opt-in tags."""
     from scope_profiler.tags_cli import main as tags_main
@@ -880,6 +910,9 @@ _COMMANDS = {
     "tui": _tui,
     "line-profile": _line_profile,
     "diff": _diff,
+    "scaling-model": _scaling_model,
+    "waits": _waits,
+    "what-if": _what_if,
     "check": _check,
     "tags": _tags,
     "benchmark": _benchmark,
@@ -966,6 +999,24 @@ def main(argv=None):
         "check",
         add_help=False,
         help="Fail on profiling regressions (see `scope-profiler check --help`)",
+    )
+    subparsers.add_parser(
+        "scaling-model",
+        add_help=False,
+        help="Fit how each region's time grows with the run size and predict "
+        "larger runs (see `scope-profiler scaling-model --help`)",
+    )
+    subparsers.add_parser(
+        "waits",
+        add_help=False,
+        help="Split MPI time into waiting and transfer and name the late rank "
+        "and region (see `scope-profiler waits --help`)",
+    )
+    subparsers.add_parser(
+        "what-if",
+        add_help=False,
+        help="Predict the run's saving when a region is made faster, by "
+        "replaying the ranks (see `scope-profiler what-if --help`)",
     )
     subparsers.add_parser(
         "tags",

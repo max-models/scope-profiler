@@ -2516,6 +2516,38 @@ class ProfileManager:
                 cls._metadata_scopes.append((start, end, merged))
 
     @classmethod
+    def work(cls, amount: float, unit: str | None = None):
+        """Report the work done by the calls completed inside this scope.
+
+        ``with sp.work(n_particles, "particle-steps"), push:`` gives ``push``
+        a total work and a time per unit of work (the ``work`` and
+        ``per_work`` columns of ``inspect``, ``diff --metric per_work``), so
+        runs of different sizes, and different codes, compare per particle,
+        cell or unknown rather than per call. It is :meth:`metadata` with the
+        keys ``work`` and ``work_unit``: every call completed inside the
+        scope, nested regions included, reports this amount, so wrap only the
+        region the work belongs to.
+
+        Parameters
+        ----------
+        amount : float
+            Units of work each call completed inside the scope did.
+        unit : str, optional
+            Name of the unit, e.g. ``"particle-steps"``, shown next to the total.
+
+        Returns
+        -------
+        contextlib.AbstractContextManager
+            The metadata scope.
+        """
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise TypeError(f"work must be a number, got {type(amount).__name__}")
+        values = {"work": amount}
+        if unit is not None:
+            values["work_unit"] = str(unit)
+        return cls.metadata(**values)
+
+    @classmethod
     def registered_regions(cls) -> tuple[str, ...]:
         """Names of all instrumentation points known to this manager."""
         return tuple(cls._regions)
