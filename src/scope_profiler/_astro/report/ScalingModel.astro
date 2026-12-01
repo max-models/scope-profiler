@@ -1,0 +1,30 @@
+---
+// The scaling model of each region over the compared runs (scope-profiler scaling-model).
+import './report.css';
+import Parts from './Parts.astro';
+const { data } = Astro.props;
+const model = data.report.scaling_model;
+---
+<div class="sp-report not-content">
+	{model.findings.length > 0 && (
+		<ul class="findings">
+			{model.findings.map((finding) => <li class={finding.tone}><Parts parts={finding.parts} /></li>)}
+		</ul>
+	)}
+	<div class="table-scroll">
+		<table class="runs-table">
+			<thead>
+				<tr>
+					<th>region</th><th title={`p = ${model.x_label}`}>model</th>
+					<th title="mean relative error predicting each run from the others">error</th>
+					<th title="the constant share of a shrinking region at the smallest run">serial</th>
+					{model.predict.map((size) => <th title="predicted">at {size} {model.x_label}</th>)}
+				</tr>
+			</thead>
+			<tbody>
+				{model.rows.map((row) => <tr><td>{row.region}</td><td><code>{row.formula}</code></td><td>{row.error}</td><td>{row.serial}</td>{row.predictions.map((value) => <td>{value}</td>)}</tr>)}
+			</tbody>
+		</table>
+	</div>
+	<p class="muted table-note">Each region's time over {model.sizes.join(', ')} {model.x_label}, fitted with one term c0 + c1 p<sup>i</sup> log<sub>2</sub>(p)<sup>j</sup>; predictions beyond the measured runs are extrapolations.</p>
+</div>

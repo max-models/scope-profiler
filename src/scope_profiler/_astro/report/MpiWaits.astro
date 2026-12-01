@@ -1,0 +1,44 @@
+---
+// A run's MPI time split into waiting and transfer, who the others waited for, and what
+// speeding up each region would save the whole run (scope-profiler waits and what-if).
+import './report.css';
+import Parts from './Parts.astro';
+const { data } = Astro.props;
+const { mpi, region_ids: regionIds } = data.report;
+---
+<div class="sp-report not-content">
+	<ul class="findings">
+		{mpi.findings.map((finding) => <li class={finding.tone}><Parts parts={finding.parts} regionIds={regionIds} /></li>)}
+	</ul>
+	<h4>MPI time, summed over ranks</h4>
+	<div class="table-scroll">
+		<table class="runs-table">
+			<thead><tr><th>operation</th><th>calls</th><th>time</th><th title="time before the last partner arrived">waiting</th><th>waiting share</th><th title="the rest">transfer</th></tr></thead>
+			<tbody>
+				{mpi.operations.map((row) => <tr><td>{row.name}</td><td>{row.calls}</td><td>{row.time}</td><td>{row.wait}</td><td>{row.wait_pct}</td><td>{row.transfer}</td></tr>)}
+			</tbody>
+		</table>
+	</div>
+	{mpi.blame.length > 0 && (<>
+		<h4>Who the others waited for</h4>
+		<div class="table-scroll">
+			<table class="runs-table">
+				<thead><tr><th>late rank</th><th title="the innermost region the late rank was in">in region</th><th>caused waiting</th><th>of all waiting</th><th>waits</th></tr></thead>
+				<tbody>
+					{mpi.blame.map((row) => <tr><td>{row.rank}</td><td>{row.region}</td><td>{row.wait}</td><td>{row.share}</td><td>{row.waits}</td></tr>)}
+				</tbody>
+			</table>
+		</div>
+	</>)}
+	<h4>What if a region were twice as fast (replayed run: {mpi.baseline})</h4>
+	<div class="table-scroll">
+		<table class="runs-table">
+			<thead><tr><th>region</th><th title="the replayed run with the region sped up">run saves</th><th>of the run</th><th title="its time on its busiest rank, halved">naive estimate</th></tr></thead>
+			<tbody>
+				{mpi.what_if.map((row) => <tr><td>{row.region}</td><td>{row.saved}</td><td>{row.saved_pct}</td><td>{row.naive}</td></tr>)}
+			</tbody>
+		</table>
+	</div>
+	<p class="muted table-note">The replay keeps who waits for whom: a saving below the naive estimate means other ranks set the pace. (MPI transfer) is a network twice as fast.</p>
+	{mpi.notes.map((note) => <p class="muted table-note">{note}.</p>)}
+</div>

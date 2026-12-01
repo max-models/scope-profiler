@@ -4,6 +4,11 @@
 
 ### Added
 
+- Reports and catalogue pages show the new analyses: an **MPI waits and what-if** section on a
+  multi-rank MPI run (waiting against transfer, who the others waited for, what speeding up
+  each region saves), a **Scaling model** section on a comparison of three or more run sizes,
+  and a **Time per unit of work** chart when regions report work. `plot durations --metrics
+  per_work` draws the same chart.
 - Guide "Where to optimise": time per unit of work, scaling models, MPI waits and what-if,
   each on a small run.
 - Time per unit of work from native code: `sp_work(amount)` in C (`sp::work` in C++,

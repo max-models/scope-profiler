@@ -1358,6 +1358,8 @@ def _run_mdx(
     if report["balance"]:
         add("Load balance", "LoadBalance")
         add("Rank comparison", "RankMatrix", 3)
+    if report.get("mpi"):
+        add("MPI waits and what-if", "MpiWaits")
     if report["line_profiles"]:
         add("Line profile", "LineProfiles")
     if report["hardware"]:
@@ -1426,6 +1428,8 @@ def _case_mdx(
         add("Runs", "RunsTable")
         add("What changed", "CompareControls")
         add("Durations", "CompareTable")
+        if report.get("scaling_model"):
+            add("Scaling model", "ScalingModel")
         if charts is not None and (charts["panels"] or charts["notes"]):
             add("Charts", "Charts")
     if case.info:
