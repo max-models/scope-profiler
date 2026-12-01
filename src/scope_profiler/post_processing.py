@@ -297,9 +297,9 @@ def _add_duration_args(parser: argparse.ArgumentParser) -> None:
         "--metrics",
         nargs="*",
         type=str,
-        choices=["avg", "min", "max", "total", "first", "last"],
+        choices=["avg", "min", "max", "total", "first", "last", "per_work"],
         default=["total"],
-        metavar="{avg,min,max,total,first,last}",
+        metavar="{avg,min,max,total,first,last,per_work}",
         help=(
             "Duration statistics to draw/export (default: total). "
             "first/last are the chronologically first and last call's "

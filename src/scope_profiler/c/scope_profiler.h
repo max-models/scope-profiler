@@ -69,10 +69,9 @@ extern "C" {
 #endif
 
 /* Trace format version written for this profiler; keep in step with
- * native_trace.py. Bumped to 2 to add per-region source location; a version-2
- * reader still accepts legacy version-1 files with no source
- * information. */
-#define SP_FORMAT_VERSION 2
+ * native_trace.py. Version 2 added per-region source location, version 3 the
+ * work of each call (sp_work()); readers accept every earlier version. */
+#define SP_FORMAT_VERSION 3
 
 /* Returned by sp_region()/sp_region_at() when profiling is not running.
  * sp_begin/sp_end ignore it, so unprofiled builds need no conditionals at the
@@ -224,6 +223,13 @@ void sp_profiler_end(sp_profiler *profiler, int region);
  * it. Returns SP_ERR_UNMATCHED_END if nothing is open. */
 int sp_profiler_end_last(sp_profiler *profiler);
 
+/* Report the work done by the innermost call still open (of any region), e.g.
+ * the particles it pushed: scope-profiler then shows the region's total work
+ * and its time per unit of work (`inspect`, `diff --metric per_work`). A
+ * second call before the region ends replaces the value. Returns SP_OK,
+ * SP_ERR_INACTIVE, SP_ERR_UNMATCHED_END (no call open) or SP_ERR_NO_MEMORY. */
+int sp_profiler_work(sp_profiler *profiler, double amount);
+
 /* Enter a region and return a token for exactly this call. */
 sp_scope sp_profiler_scope_begin(sp_profiler *profiler, int region);
 
@@ -315,6 +321,9 @@ void sp_begin(int region);
 
 /* sp_profiler_end() against the default context. */
 void sp_end(int region);
+
+/* sp_profiler_work() against the default context. */
+int sp_work(double amount);
 
 /* Number of times a region was entered. Readable after sp_finalize(). */
 int64_t sp_num_calls(int region);

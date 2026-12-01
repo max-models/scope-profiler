@@ -956,6 +956,13 @@ def chart_description_text(title: str, payload: dict, comparison: bool = False) 
                 "ranks, longest first."
             )
         return f"Grouped bars compare each region's {what} across the profiled runs."
+    if title == "Time per unit of work":
+        return (
+            "Each bar shows the time of a region's calls divided by the work "
+            "they reported (sp.work), so runs of different sizes and different "
+            "codes compare per particle or cell rather than per call. Regions "
+            "that report no work have no bar."
+        )
     if title.startswith("Change:"):
         return (
             "Percent change in each region's total duration, candidate over "
@@ -1137,6 +1144,138 @@ def line_profile_list_model(results, functions) -> dict:
     }
 
 
+#: Rows of the operations, blame and what-if tables of a run's MPI section.
+_MPI_ROWS = 6
+
+
+def mpi_analysis_model(results, ranks=None) -> dict | None:
+    """Who waited for whom in MPI, and what speeding up each region would save.
+
+    None for a single rank, a run without MPI regions (``profile_mpi_calls``
+    or the C++ wrappers), or without per-call data. Otherwise ``findings``
+    (lists of parts, like :func:`summary_model`'s), ``operations``, ``blame``
+    and ``what_if`` (rows of text), from
+    :func:`~scope_profiler.mpi_waits.analyse_mpi_waits` and
+    :func:`~scope_profiler.what_if.what_if`.
+    """
+    from scope_profiler.mpi_waits import OUTSIDE, analyse_mpi_waits
+    from scope_profiler.region import EventDataUnavailableError
+    from scope_profiler.what_if import what_if
+
+    if results.num_ranks < 2 or not any(
+        region.name.startswith("mpi:") for region in results.get_regions()
+    ):
+        return None
+    try:
+        waits = analyse_mpi_waits(results)
+        replay = what_if(results, top=_MPI_ROWS)
+    except (EventDataUnavailableError, KeyError, ValueError):
+        return None
+    total = waits["total"]
+    if not total["mpi"]:
+        return None
+    share = total["wait"] / total["mpi"]
+    findings = [
+        {
+            "tone": "warn" if share >= 0.5 else "info",
+            "parts": [
+                f"{100 * share:.0f}% of the time in MPI "
+                f"({_duration_text(total['wait'])} of "
+                f"{_duration_text(total['mpi'])}, summed over ranks) is waiting "
+                "for a late partner, the rest moving data"
+                + (
+                    ": a load-balance problem more than a network one."
+                    if share >= 0.5
+                    else "."
+                )
+            ],
+        },
+    ]
+    if waits["blame"]:
+        top = waits["blame"][0]
+        where = (
+            ["outside every region"]
+            if top["region"] == OUTSIDE
+            else ["in ", {"region": top["region"]}]
+        )
+        findings.append(
+            {
+                "tone": "info",
+                "parts": [
+                    f"The others waited longest for rank {top['late_rank']}, ",
+                    *where,
+                    (
+                        f": {_duration_text(top['wait'])}, "
+                        f"{100 * top['wait'] / total['wait']:.0f}% of all waiting."
+                    ),
+                ],
+            },
+        )
+    rows = [row for row in replay["regions"] if row["region"] != "(MPI transfer)"]
+    if rows:
+        best = rows[0]
+        largest = max(rows, key=lambda row: row["busiest_rank_time"])
+        parts = [
+            "Making ",
+            {"region": best["region"]},
+            (
+                f" twice as fast is predicted to save the run "
+                f"{_duration_text(best['saved'])} ({best['saved_pct']:.0f}%)"
+            ),
+        ]
+        if largest is not best and largest["saved"] < 0.5 * largest["naive"]:
+            parts += [
+                "; the larger ",
+                {"region": largest["region"]},
+                (
+                    f" would save only {_duration_text(largest['saved'])}, since "
+                    "other ranks set the pace."
+                ),
+            ]
+        else:
+            parts.append(".")
+        findings.append({"tone": "info", "parts": parts})
+    return {
+        "findings": findings,
+        "operations": [
+            {
+                "name": name,
+                "calls": str(entry["calls"]),
+                "time": _duration_text(entry["seconds"]),
+                "wait": _duration_text(entry["wait"]),
+                "wait_pct": (
+                    f"{100 * entry['wait'] / entry['seconds']:.0f}%"
+                    if entry["seconds"]
+                    else "-"
+                ),
+                "transfer": _duration_text(entry["transfer"]),
+            }
+            for name, entry in list(waits["operations"].items())[:_MPI_ROWS]
+        ],
+        "blame": [
+            {
+                "rank": str(entry["late_rank"]),
+                "region": entry["region"],
+                "wait": _duration_text(entry["wait"]),
+                "share": f"{100 * entry['wait'] / total['wait']:.0f}%",
+                "waits": str(entry["instances"]),
+            }
+            for entry in waits["blame"][:_MPI_ROWS]
+        ],
+        "what_if": [
+            {
+                "region": row["region"],
+                "saved": _duration_text(row["saved"]),
+                "saved_pct": f"{row['saved_pct']:.1f}%",
+                "naive": _duration_text(row["naive"]),
+            }
+            for row in replay["regions"]
+        ],
+        "baseline": _duration_text(replay["baseline"]),
+        "notes": waits["notes"],
+    }
+
+
 def run_page_model(
     results,
     include=None,
@@ -1151,7 +1290,8 @@ def run_page_model(
 
     The sections are ``meta``, ``summary``, ``hotspots``, ``regions`` (the table),
     ``balance`` and ``matrix`` (None for a single rank), ``line_profiles`` (None
-    without any), ``metadata`` and ``hardware``. ``region_ids`` maps a region to
+    without any), ``metadata``, ``hardware`` and ``mpi`` (see
+    :func:`mpi_analysis_model`, None without MPI regions). ``region_ids`` maps a region to
     the ``id`` of its first row in ``regions["groups"]``, for links to it.
 
     ``host_keys`` and ``metadata_keys`` limit which host-describing fields the
@@ -1187,6 +1327,7 @@ def run_page_model(
         ),
         "metadata": metadata_model(results.metadata, metadata_keys),
         "hardware": hardware_model([results], include, exclude, ranks),
+        "mpi": mpi_analysis_model(results, ranks),
     }
 
 
@@ -1246,6 +1387,100 @@ def compare_dataset(runs, per_run_rows, per_rank: bool) -> dict:
     }
 
 
+def _scaling_size(run, field: str):
+    from scope_profiler.report_data import _scaling_value
+
+    if field in {"num_ranks", "num_nodes", "omp_num_threads", "total_cores"}:
+        return _scaling_value(run, field)
+    return run.metadata.get(field)
+
+
+def scaling_model_model(runs, x_field: str | None = None) -> dict | None:
+    """The scaling model of each region over the compared runs, for a report.
+
+    None unless the runs cover three or more values of ``x_field`` (default:
+    the field a speedup chart would use). Otherwise ``x_label``, ``sizes``,
+    ``predict`` (the two run sizes predicted), ``rows`` (region, formula,
+    error, serial fraction and predictions as text, the whole run last) and
+    ``findings`` (the crossover and the efficiency limit, as parts).
+    """
+    from scope_profiler.report_data import _scaling_field
+    from scope_profiler.scaling_model import scaling_models
+
+    field = x_field or _scaling_field(runs)
+    if field is None:
+        return None
+    try:
+        sizes = sorted({float(_scaling_size(run, field)) for run in runs})
+    except (TypeError, ValueError):
+        return None
+    if len(sizes) < 3:
+        return None
+    predict = [2 * sizes[-1], 8 * sizes[-1]]
+    try:
+        result = scaling_models(runs, x_field=field, predict=predict, top=_MPI_ROWS + 2)
+    except ValueError:
+        return None
+    label = {
+        "num_ranks": "MPI ranks",
+        "num_nodes": "nodes",
+        "omp_num_threads": "OpenMP threads",
+        "total_cores": "cores",
+    }.get(field, field)
+
+    def row(entry, name):
+        serial = entry["serial_fraction"]
+        return {
+            "region": name,
+            "formula": entry["formula"],
+            "error": f"{100 * entry['error']:.0f}%",
+            "serial": "-" if serial is None else f"{100 * serial:.0f}%",
+            "predictions": [
+                _duration_text(item["seconds"]) for item in entry["predictions"]
+            ],
+        }
+
+    rows = [row(entry, entry["name"]) for entry in result["regions"]]
+    if result["run"] is not None:
+        rows.append(row(result["run"], "(whole run)"))
+    findings = []
+    crossover = result["crossover"]
+    if crossover is not None:
+        findings.append(
+            {
+                "tone": "warn",
+                "parts": [
+                    f"At {crossover['size']:g} {label}, ",
+                    {"region": crossover["region"]},
+                    " is predicted to take more time than ",
+                    {"region": crossover["overtakes"]},
+                    ".",
+                ],
+            },
+        )
+    limit = result["efficiency_limit"]
+    if limit is not None:
+        findings.append(
+            {
+                "tone": "warn",
+                "parts": [
+                    (
+                        "The whole run's parallel efficiency is predicted to fall "
+                        f"below 50% at {limit['size']:g} {label} "
+                        f"({100 * limit['efficiency']:.0f}%)."
+                    ),
+                ],
+            },
+        )
+    return {
+        "x_label": label,
+        "sizes": [f"{size:g}" for size in sizes],
+        "predict": [f"{size:g}" for size in predict],
+        "rows": rows,
+        "findings": findings,
+    }
+
+
 def comparison_page_model(
     runs, include=None, exclude=None, ranks=None, sort="start", reference=None
 ) -> dict:
@@ -1255,6 +1490,8 @@ def comparison_page_model(
     two runs. ``candidates`` and ``table`` are the report's comparison of the runs
     against the first; with ``reference`` they cover only that many runs after the
     first, as the reference a page's own computation is checked against.
+    ``scaling_model`` is :func:`scaling_model_model` of the runs (None unless they
+    cover three or more run sizes).
     """
     per_run_rows = [report_rows(run, include, exclude, ranks, sort) for run in runs]
     per_rank = len({run.num_ranks for run in runs}) > 1
@@ -1274,4 +1511,5 @@ def comparison_page_model(
         ],
         "table": compare_table_model(runs[:count], entries, per_rank),
         "dataset": compare_dataset(runs, per_run_rows, per_rank),
+        "scaling_model": scaling_model_model(runs),
     }

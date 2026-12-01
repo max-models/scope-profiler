@@ -817,6 +817,14 @@ def _import_timers(argv):
         help="leave out the blocks of iterations before N, e.g. a warm-up",
     )
     parser.add_argument(
+        "--work",
+        nargs="+",
+        default=[],
+        metavar="SECTION=N",
+        help="the work one call of a section does on one rank (particles, "
+        "cells), for its time per unit of work in inspect and diff",
+    )
+    parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
@@ -824,12 +832,22 @@ def _import_timers(argv):
     )
     args = parser.parse_args(argv)
 
+    work = {}
+    for item in args.work:
+        section, _, amount = item.rpartition("=")
+        try:
+            work[section] = float(amount)
+        except ValueError:
+            parser.error(f"--work takes SECTION=N, got {item!r}")
+        if not section:
+            parser.error(f"--work takes SECTION=N, got {item!r}")
     try:
         path = convert_flat_timers(
             args.inputs,
             args.output,
             label=args.label,
             min_iteration=args.from_iteration,
+            work=work,
         )
     except FlatTimerFormatError as exc:
         parser.error(str(exc))

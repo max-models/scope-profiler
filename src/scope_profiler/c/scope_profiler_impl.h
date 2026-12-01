@@ -70,6 +70,7 @@
 
 #include "scope_profiler.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,6 +107,7 @@ typedef struct {
     int32_t source_line; /* -1 if unknown */
     int64_t *start_times;
     int64_t *end_times;
+    double *work;     /* work per call, NaN if none; NULL until sp_work() */
     int64_t ptr;      /* slots used */
     int64_t capacity;
     int64_t num_calls;
@@ -258,8 +260,10 @@ static void release_buffers(sp_profiler *profiler)
     for (i = 0; i < profiler->n_regions; ++i) {
         free(profiler->regions[i].start_times);
         free(profiler->regions[i].end_times);
+        free(profiler->regions[i].work);
         profiler->regions[i].start_times = NULL;
         profiler->regions[i].end_times = NULL;
+        profiler->regions[i].work = NULL;
         profiler->regions[i].capacity = 0;
         profiler->regions[i].ptr = 0;
         profiler->regions[i].depth = 0;
@@ -318,6 +322,7 @@ SP_IMPL_API void sp_destroy(sp_profiler *profiler)
         free(profiler->regions[i].source_file);
         free(profiler->regions[i].start_times);
         free(profiler->regions[i].end_times);
+        free(profiler->regions[i].work);
     }
     free(profiler->regions);
     free(profiler->output_prefix);
@@ -431,6 +436,19 @@ static int grow(sp_region_t *region)
     }
     region->end_times = ends;
 
+    if (region->work != NULL) {
+        double *work = (double *)realloc(region->work, (size_t)capacity * sizeof(double));
+        int64_t slot;
+
+        if (work == NULL) {
+            return 1;
+        }
+        for (slot = region->capacity; slot < capacity; ++slot) {
+            work[slot] = NAN;
+        }
+        region->work = work;
+    }
+
     region->capacity = capacity;
     return 0;
 }
@@ -468,8 +486,46 @@ SP_IMPL_API void sp_profiler_begin(sp_profiler *profiler, int region)
         profiler->open_stack[profiler->open_depth] = region;
     }
     profiler->open_depth += 1;
+    if (r->work != NULL) {
+        r->work[r->open_slots[r->depth - 1]] = NAN;
+    }
     r->start_times[r->open_slots[r->depth - 1]] = sp_now_ns();
     profiler->last_error = SP_OK;
+}
+
+SP_IMPL_API int sp_profiler_work(sp_profiler *profiler, double amount)
+{
+    sp_region_t *r;
+    int region;
+
+    if (profiler == NULL || !profiler->active) {
+        return SP_ERR_INACTIVE;
+    }
+    if (profiler->open_depth <= 0 || profiler->open_depth > SP_MAX_OPEN) {
+        profiler->last_error = SP_ERR_UNMATCHED_END;
+        return SP_ERR_UNMATCHED_END;
+    }
+    region = profiler->open_stack[profiler->open_depth - 1];
+    r = &profiler->regions[region];
+    if (r->depth <= 0) {
+        profiler->last_error = SP_ERR_UNMATCHED_END;
+        return SP_ERR_UNMATCHED_END;
+    }
+    if (r->work == NULL) {
+        int64_t slot;
+
+        r->work = (double *)malloc((size_t)r->capacity * sizeof(double));
+        if (r->work == NULL) {
+            profiler->last_error = SP_ERR_NO_MEMORY;
+            return SP_ERR_NO_MEMORY;
+        }
+        for (slot = 0; slot < r->capacity; ++slot) {
+            r->work[slot] = NAN;
+        }
+    }
+    r->work[r->open_slots[r->depth - 1]] = amount;
+    profiler->last_error = SP_OK;
+    return SP_OK;
 }
 
 /* End the call currently open in `region` (its innermost, per open_slots),
@@ -797,6 +853,13 @@ static int write_trace(sp_profiler *profiler)
         failed |= fwrite(&count, sizeof(count), 1, out) != 1;
         failed |= fwrite(region->start_times, sizeof(int64_t), (size_t)count, out) != (size_t)count;
         failed |= fwrite(region->end_times, sizeof(int64_t), (size_t)count, out) != (size_t)count;
+        {
+            int32_t has_work = region->work != NULL ? 1 : 0;
+
+            failed |= fwrite(&has_work, sizeof(has_work), 1, out) != 1;
+            failed |= has_work &&
+                      fwrite(region->work, sizeof(double), (size_t)count, out) != (size_t)count;
+        }
     }
 
     if (fclose(out) != 0) {
@@ -1155,6 +1218,11 @@ SP_IMPL_API void sp_begin(int region)
 SP_IMPL_API void sp_end(int region)
 {
     sp_profiler_end(g_default, region);
+}
+
+SP_IMPL_API int sp_work(double amount)
+{
+    return sp_profiler_work(g_default, amount);
 }
 
 SP_IMPL_API int64_t sp_num_calls(int region)

@@ -53,6 +53,20 @@ def _has_call_timestamps(run) -> bool:
     )
 
 
+def _reports_work(runs) -> bool:
+    """Whether a region of any run reported work (``sp.work``, ``sp_work``)."""
+    from scope_profiler.region import EventDataUnavailableError
+
+    for run in runs:
+        for region in run.get_regions():
+            try:
+                if region.work_totals is not None:
+                    return True
+            except EventDataUnavailableError:
+                return False
+    return False
+
+
 def _scaling_field(runs) -> str | None:
     """The parallelism compared runs differ in, for a speedup chart.
 
@@ -397,6 +411,16 @@ def collect_chart_payloads(
             # Where the time went is the first question about one run, so its
             # durations lead, above the timeline.
             charts.insert(0, charts.pop())
+        if _reports_work(runs):
+            # Per particle or cell rather than per call: what stays comparable
+            # across runs of different sizes, and between codes.
+            collect(
+                "Time per unit of work",
+                plot_durations,
+                payload_dir / "per-work.json",
+                runs,
+                **{**durations, "metric": "per_work", "sort_by": "total"},
+            )
 
         # Both rank views are empty or trivial with a single rank. A comparison leaves
         # them to each run's own page, unless asked to draw them over the runs.

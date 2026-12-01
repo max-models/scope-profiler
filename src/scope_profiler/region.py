@@ -283,6 +283,15 @@ class Region:
             the calls that reported work, and the first unit given (or None).
             None when no call reported work.
         """
+        if self._aggregate is not None:
+            # Only the total is kept, for all the region's calls.
+            if "work" not in self._aggregate:
+                return None
+            return (
+                float(self._aggregate["work"]),
+                self._aggregate["total"] / NS_PER_SECOND,
+                self._aggregate.get("work_unit"),
+            )
         work = 0.0
         nanoseconds = 0
         unit = None

@@ -33,7 +33,7 @@ def test_format_versions_are_deliberately_independent():
     """Changing one format must not silently renumber the other formats."""
     assert CURRENT_SCHEMA_VERSION == 3
     assert JSON_FORMAT_VERSION == 1
-    assert NATIVE_FORMAT_VERSION == 2
+    assert NATIVE_FORMAT_VERSION == 3
 
 
 @pytest.mark.skipif(

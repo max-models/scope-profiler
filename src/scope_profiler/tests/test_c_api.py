@@ -1667,3 +1667,46 @@ def test_the_examples_directory_still_builds_and_runs(tmp_path):
     } == set(results.region_names)
     assert results["c:timestep"].num_calls == 20
     assert results["c:stencil"].num_calls == 100
+
+
+WORK_PROGRAM = r"""
+#include "scope_profiler.h"
+#include <stdio.h>
+
+int main(void)
+{
+    int push, outer, step;
+
+    if (sp_work(1.0) != SP_ERR_INACTIVE) return 10;
+    sp_init("trace", 0);
+    outer = sp_region("outer");
+    push = sp_region("push");
+    if (sp_work(1.0) != SP_ERR_UNMATCHED_END) return 11; /* nothing open */
+    /* More calls than the initial capacity, so the work buffer grows too. */
+    for (step = 0; step < 1500; ++step) {
+        sp_begin(outer);
+        sp_begin(push);
+        if (step % 2 == 0 && sp_work(10.0 + step) != SP_OK) return 12;
+        sp_end(push);
+        sp_end(outer);
+    }
+    return sp_finalize();
+}
+"""
+
+
+def test_work_is_recorded_per_call_and_imported(tmp_path):
+    executable = build(tmp_path, WORK_PROGRAM)
+    run(executable, tmp_path)
+
+    _, regions = read_trace(tmp_path / "trace_rank00000.spt")
+    work = regions["push"].work
+    assert len(work) == 1500
+    assert work[0] == 10.0 and np.isnan(work[1]) and work[1498] == 1508.0
+    assert regions["outer"].work is None
+
+    results = load_traces(tmp_path)
+    total, seconds, _ = results["push"].work_totals
+    assert total == sum(10.0 + step for step in range(0, 1500, 2))
+    assert seconds > 0
+    assert results["outer"].work_totals is None

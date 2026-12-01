@@ -89,11 +89,13 @@ from scope_profiler.report_model import (
     line_profile_model,
     matrix_model,
     metadata_model,
+    mpi_analysis_model,
     partition_line_profiles,
     region_table_model,
     report_rows,
     run_meta_model,
     runs_table_model,
+    scaling_model_model,
     summary_model,
     wall_model,
 )
@@ -961,6 +963,162 @@ def _parts_html(parts, region_link, section_id) -> str:
                 f'<a href="#{section_id}-{part["anchor"]}">{_text(part["text"])}</a>'
             )
     return "".join(rendered)
+
+
+def _findings_html(findings, region_link, section_id) -> str:
+    """A model's findings as the report's bulleted list."""
+    if not findings:
+        return ""
+    return (
+        '<ul class="findings">'
+        + "".join(
+            f'<li class="{item["tone"]}">'
+            f"{_parts_html(item['parts'], region_link, section_id)}</li>"
+            for item in findings
+        )
+        + "</ul>"
+    )
+
+
+def _simple_table_html(headers, rows, css_class="runs-table") -> str:
+    """A plain table of already-formatted cells: (header, title) and rows."""
+    head = "".join(
+        f'<th title="{_text(title)}">{_text(name)}</th>'
+        if title
+        else f"<th>{_text(name)}</th>"
+        for name, title in headers
+    )
+    body = "".join(
+        "<tr>" + "".join(f"<td>{_text(cell)}</td>" for cell in row) + "</tr>"
+        for row in rows
+    )
+    return (
+        f'<div class="table-scroll"><table class="{css_class}"><thead><tr>{head}'
+        f"</tr></thead><tbody>{body}</tbody></table></div>"
+    )
+
+
+def _mpi_html(model, region_ids, section_id) -> str:
+    """The MPI section of a run: waiting against transfer, blame, what-if."""
+    region_link = _region_linker(region_ids)
+    parts = [
+        f'<h3 id="{section_id}-mpi">MPI waits and what-if</h3>',
+        _findings_html(model["findings"], region_link, section_id),
+        "<h4>MPI time, summed over ranks</h4>",
+        _simple_table_html(
+            [
+                ("operation", ""),
+                ("calls", ""),
+                ("time", ""),
+                ("waiting", "time before the last partner arrived"),
+                ("waiting share", ""),
+                ("transfer", "the rest"),
+            ],
+            [
+                [
+                    row["name"],
+                    row["calls"],
+                    row["time"],
+                    row["wait"],
+                    row["wait_pct"],
+                    row["transfer"],
+                ]
+                for row in model["operations"]
+            ],
+        ),
+    ]
+    if model["blame"]:
+        parts += [
+            "<h4>Who the others waited for</h4>",
+            _simple_table_html(
+                [
+                    ("late rank", ""),
+                    ("in region", "the innermost region the late rank was in"),
+                    ("caused waiting", ""),
+                    ("of all waiting", ""),
+                    ("waits", ""),
+                ],
+                [
+                    [
+                        row["rank"],
+                        row["region"],
+                        row["wait"],
+                        row["share"],
+                        row["waits"],
+                    ]
+                    for row in model["blame"]
+                ],
+            ),
+        ]
+    parts += [
+        (
+            f"<h4>What if a region were twice as fast (replayed run: "
+            f"{_text(model['baseline'])})</h4>"
+        ),
+        _simple_table_html(
+            [
+                ("region", ""),
+                ("run saves", "the replayed run with the region sped up"),
+                ("of the run", ""),
+                ("naive estimate", "its time on its busiest rank, halved"),
+            ],
+            [
+                [row["region"], row["saved"], row["saved_pct"], row["naive"]]
+                for row in model["what_if"]
+            ],
+        ),
+        (
+            '<p class="muted table-note">The replay keeps who waits for whom: a '
+            "saving below the naive estimate means other ranks set the pace. "
+            "(MPI transfer) is a network twice as fast. "
+            "<code>scope-profiler waits</code> and <code>scope-profiler what-if</code> "
+            "give the full tables.</p>"
+        ),
+    ]
+    parts += [
+        f'<p class="muted table-note">{_text(note)}.</p>' for note in model["notes"]
+    ]
+    return "".join(parts)
+
+
+def _scaling_model_html(model) -> str:
+    """The comparison's scaling models: one fitted term per region."""
+    return (
+        '<section id="compare-scaling"><h2>Scaling model</h2>'
+        + _findings_html(
+            model["findings"], lambda name: f"<strong>{_text(name)}</strong>", "compare"
+        )
+        + _simple_table_html(
+            [
+                ("region", ""),
+                ("model", f"p = {model['x_label']}"),
+                ("error", "mean relative error predicting each run from the others"),
+                (
+                    "serial",
+                    "the constant share of a shrinking region at the smallest run",
+                ),
+                *[
+                    (f"at {size} {model['x_label']}", "predicted")
+                    for size in model["predict"]
+                ],
+            ],
+            [
+                [
+                    row["region"],
+                    row["formula"],
+                    row["error"],
+                    row["serial"],
+                    *row["predictions"],
+                ]
+                for row in model["rows"]
+            ],
+        )
+        + f'<p class="muted table-note">Each region\'s time over '
+        f"{_text(', '.join(model['sizes']))} {_text(model['x_label'])}, fitted with "
+        "one term c0 + c1 p<sup>i</sup> log<sub>2</sub>(p)<sup>j</sup>; predictions "
+        "beyond the measured runs are extrapolations. "
+        "<code>scope-profiler scaling-model</code> gives more.</p>" + "</section>"
+    )
 
 
 def _summary_html(results, rows, entries, base, balance, region_ids, section_id):
@@ -2324,6 +2482,10 @@ def _single_run_body(results, include, exclude, ranks, sort, columns, charts, li
     if balance is not None:
         links.append((f"{section_id}-balance", "Load balance"))
         parts.append(_load_balance_html(results, balance, region_ids, section_id))
+    mpi = mpi_analysis_model(results, ranks)
+    if mpi is not None:
+        links.append((f"{section_id}-mpi", "MPI waits"))
+        parts.append(_mpi_html(mpi, region_ids, section_id))
     if unmatched:
         links.append((f"{section_id}-lines", "Line profile"))
         parts.append(
@@ -2374,6 +2536,9 @@ def _comparison_body(runs, include, exclude, ranks, sort, charts, links, limits)
         ("compare-changes", "What changed"),
         ("compare-durations", "Durations"),
     ]
+    scaling_model = scaling_model_model(runs)
+    if scaling_model is not None:
+        navigation.append(("compare-scaling", "Scaling model"))
     if charts:
         navigation.append(("charts", "Charts"))
     header = (
@@ -2397,6 +2562,7 @@ def _comparison_body(runs, include, exclude, ranks, sort, charts, links, limits)
         + _comparison_table_html(runs, entries, per_rank)
         + _BACK_TO_TOP
         + "</section>"
+        + (_scaling_model_html(scaling_model) if scaling_model is not None else "")
     )
     return _filter_bar(limits) + header + _navigation(navigation) + sections + charts
 

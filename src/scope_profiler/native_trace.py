@@ -23,7 +23,7 @@ input mix freely in one import.
 Trace layout, little- or big-endian, as written by ``sp_finalize``::
 
     char[8]   "SCOPEPRF"
-    int32     format version (1 or 2)
+    int32     format version (1, 2 or 3)
     int32     rank
     int64     number of regions
     per region:
@@ -37,11 +37,18 @@ Trace layout, little- or big-endian, as written by ``sp_finalize``::
         int64     number of calls
         int64[]   start timestamps, nanoseconds
         int64[]   end timestamps, nanoseconds
+        - version 3 only --
+        int32     1 if the calls reported work (sp_work), else 0
+        float64[] work of each call, NaN for a call that reported none
+                  (only when the flag is 1)
+        - end version 3 only --
 
 Version 1 is what the Fortran API writes, and what older C releases wrote: no
 per-region source location. Version 2 is the current C API, which can attach
-one via ``sp_region_at()``. Both are readable, per file, so a mixed C/Fortran
-run merges normally.
+one via ``sp_region_at()``. Version 3 (the current C and Fortran APIs) adds the
+work each call reported, which becomes the ``work`` metadata of the call (time
+per unit of work in ``inspect`` and ``diff``). Every version is readable, per
+file, so a mixed C/Fortran run merges normally.
 
 The timestamps come from the same clock as :func:`time.perf_counter_ns`, so
 Fortran and Python regions from one process tree share a timeline.
@@ -107,13 +114,13 @@ def c_include_dir() -> Path:
 MAGIC = b"SCOPEPRF"
 """First eight bytes of every trace file."""
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 """Newest layout this module writes metadata for; ``sp_finalize`` writes the
-same number. Version 1 (written by the Fortran API, and by older C releases)
-has no per-region source location; version 2 (the C API) adds one. Both are
-readable - see :func:`read_trace`."""
+same number. Version 1 (older releases) has no per-region source location;
+version 2 adds one; version 3 adds the work of each call. All are readable -
+see :func:`read_trace`."""
 
-KNOWN_FORMAT_VERSIONS = (1, 2)
+KNOWN_FORMAT_VERSIONS = (1, 2, 3)
 """Trace format versions this reader accepts."""
 
 TRACE_SUFFIX = ".spt"
@@ -145,7 +152,7 @@ class _RegionTrace:
     whether or not the trace carried source information.
     """
 
-    __slots__ = ("end_times", "source_file", "source_lineno", "start_times")
+    __slots__ = ("end_times", "source_file", "source_lineno", "start_times", "work")
 
     def __init__(
         self,
@@ -153,11 +160,22 @@ class _RegionTrace:
         end_times: np.ndarray,
         source_file: str | None = None,
         source_lineno: int | None = None,
+        work: np.ndarray | None = None,
     ):
         self.start_times = start_times
         self.end_times = end_times
         self.source_file = source_file
         self.source_lineno = source_lineno
+        self.work = work
+
+    @property
+    def event_metadata(self) -> list[dict] | None:
+        """Per-call ``{"work": x}`` (or ``{}``), or None when no call reported work."""
+        if self.work is None:
+            return None
+        return [
+            {} if np.isnan(value) else {"work": float(value)} for value in self.work
+        ]
 
     def __getitem__(self, index):
         return (self.start_times, self.end_times)[index]
@@ -225,6 +243,7 @@ def read_trace(path) -> tuple:
     order, version = _byte_order(buffer, path)
     i4 = np.dtype(f"{order}i4")
     i8 = np.dtype(f"{order}i8")
+    f8 = np.dtype(f"{order}f8")
 
     rank = int(np.frombuffer(buffer, dtype=i4, count=1, offset=12)[0])
     offset = 16
@@ -261,6 +280,13 @@ def read_trace(path) -> tuple:
             offset += 8 * count
             ends = np.frombuffer(buffer, dtype=i8, count=count, offset=offset)
             offset += 8 * count
+            work = None
+            if version >= 3:
+                (has_work,) = np.frombuffer(buffer, dtype=i4, count=1, offset=offset)
+                offset += 4
+                if int(has_work):
+                    work = np.frombuffer(buffer, dtype=f8, count=count, offset=offset)
+                    offset += 8 * count
         except ValueError as exc:
             raise TraceFormatError(f"{path}: truncated trace file ({exc})") from exc
 
@@ -271,6 +297,7 @@ def read_trace(path) -> tuple:
             np.ascontiguousarray(ends, dtype=np.int64),
             source_file=source_file,
             source_lineno=source_lineno,
+            work=None if work is None else np.array(work, dtype=np.float64),
         )
 
     if offset != len(buffer):
@@ -388,6 +415,7 @@ def read_native_ranks(path) -> tuple:
                 *region_trace,
                 source_file=region_trace.source_file,
                 source_lineno=region_trace.source_lineno,
+                event_metadata=region_trace.event_metadata,
             )
             for name, region_trace in regions.items()
         },
@@ -498,12 +526,19 @@ def write_results(results, output_path):
     # Regroup by rank: the writer emits one group per rank, as finalize() does.
     by_rank: dict = {}
     sources_by_rank: dict = {}
+    metadata_by_rank: dict = {}
     for region in results.get_regions():
         for rank, data in region.regions.items():
             by_rank.setdefault(rank, {})[region.name] = (
                 data.start_times_ns,
                 data.end_times_ns,
             )
+            if any(data.event_metadata):
+                # The work sp_work() reported, and any other per-call
+                # metadata a merged Python profile carries.
+                metadata_by_rank.setdefault(rank, {})[region.name] = list(
+                    data.event_metadata,
+                )
             if data.source_file is not None:
                 # Carried through so an import keeps the location a region was
                 # registered at (sp_region_at(), or a Python decorator), which
@@ -524,6 +559,7 @@ def write_results(results, output_path):
                     likwid=likwid.get(rank, {}),
                     likwid_environment={},
                     sources=sources_by_rank.get(rank),
+                    event_metadata=metadata_by_rank.get(rank),
                 ),
             )
     return output_path

@@ -614,6 +614,20 @@ def append_aggregate_rank(h5file, rank, payload, *, index_state=None) -> bool:
     _append(index["aggregate_minimums"], [stats[name]["minimum"] for name in names])
     _append(index["aggregate_maximums"], [stats[name]["maximum"] for name in names])
     _append(index["aggregate_exclusives"], [stats[name]["exclusive"] for name in names])
+    # Optional: the work an aggregate region did (an import of a code's own
+    # timers), NaN for the rows without it.
+    if "aggregate_work" in index or any("work" in stats[name] for name in names):
+        if "aggregate_work" not in index:
+            index.create_dataset(
+                "aggregate_work",
+                data=np.full(len(index["region_ids"]) - len(names), np.nan),
+                maxshape=(None,),
+                dtype=np.float64,
+            )
+        _append(
+            index["aggregate_work"],
+            [float(stats[name].get("work", np.nan)) for name in names],
+        )
     index_state.ranks.add(int(rank))
     return True
 

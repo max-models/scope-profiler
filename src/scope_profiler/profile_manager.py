@@ -1606,7 +1606,7 @@ class ProfileManager:
         return result
 
     @classmethod
-    def _merge_native_snapshot(cls, snapshot: dict, traces, config) -> dict:
+    def _merge_native_snapshot(cls, snapshot: dict, traces, config) -> tuple:
         """Add this rank's C/Fortran regions to its snapshot.
 
         Only the file whose rank matches this one is taken, so under MPI every
@@ -1614,6 +1614,12 @@ class ProfileManager:
         native format is accepted - a ``.spt`` trace, or the ``.h5`` an
         ``SP_USE_HDF5`` C build writes - so a mixed-language run still comes
         out as one file however its C side was compiled.
+
+        Returns
+        -------
+        tuple
+            ``(snapshot, metadata)``: the merged snapshot, and the per-call
+            metadata (the work ``sp_work()`` reported) of the native regions.
 
         Raises
         ------
@@ -1625,6 +1631,7 @@ class ProfileManager:
         from scope_profiler.native_trace import find_traces, read_native_ranks
 
         merged = dict(snapshot)
+        metadata = {}
         for path in find_traces(traces):
             ranks, _ = read_native_ranks(path)
             for name, region in ranks.get(config._rank, {}).items():
@@ -1639,7 +1646,10 @@ class ProfileManager:
                 # the call-graph reconstruction and the writer index it
                 # positionally, the way the Python side's own entries are.
                 merged[name] = (region.start_times_ns, region.end_times_ns)
-        return merged
+                if any(region.event_metadata):
+                    # The work the native side reported with sp_work().
+                    metadata[name] = list(region.event_metadata)
+        return merged, metadata
 
     @classmethod
     def _empty_results(cls):
@@ -2230,7 +2240,13 @@ class ProfileManager:
         # written or gathered, a mixed-language run looks like a single-
         # language one.
         if native_traces is not None and need_payload:
-            snapshot = cls._merge_native_snapshot(snapshot, native_traces, config)
+            snapshot, native_metadata = cls._merge_native_snapshot(
+                snapshot,
+                native_traces,
+                config,
+            )
+            if native_metadata and not config.aggregation_mode:
+                event_metadata = {**event_metadata, **native_metadata}
 
         # 4. Reconstruct this rank's nesting, now that its region set is
         # complete (native traces included). Done here, once, rather than by

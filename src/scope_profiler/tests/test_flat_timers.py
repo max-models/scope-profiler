@@ -184,3 +184,48 @@ def test_cli_import_timers(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main(["import-timers", str(tmp_path / "missing"), "-o", str(output)])
     assert "does not exist" in capsys.readouterr().err
+
+
+def test_work_per_call_gives_time_per_work(tmp_path):
+    _two_ranks(tmp_path / "timer")
+
+    path = convert_flat_timers(
+        tmp_path / "timer",
+        tmp_path / "run.h5",
+        work={"push": 1000.0},
+    )
+
+    results = read_h5(path)
+    # 110 calls per rank of 1000 units each, over both ranks.
+    work, seconds, _ = results["push"].work_totals
+    assert work == 2 * 110 * 1000.0
+    assert seconds == pytest.approx(results["push"].total_duration)
+    assert results["push"].time_per_work == pytest.approx(seconds / work)
+    assert results["field solve"].work_totals is None
+
+    with pytest.raises(FlatTimerFormatError, match="do not have: nope"):
+        load_flat_timers(tmp_path / "timer", work={"nope": 1.0})
+
+
+def test_cli_import_timers_work(tmp_path, capsys):
+    _two_ranks(tmp_path / "timer")
+    output = tmp_path / "out.h5"
+
+    main(
+        [
+            "import-timers",
+            str(tmp_path / "timer"),
+            "-o",
+            str(output),
+            "-q",
+            "--work",
+            "push=4",
+            "field solve=2",
+        ],
+    )
+    assert read_h5(output)["field solve"].work_totals[0] == 2 * 11 * 2.0
+
+    for bad in ("push", "=3", "push=fast"):
+        with pytest.raises(SystemExit):
+            main(["import-timers", str(tmp_path / "timer"), "--work", bad])
+        assert "SECTION=N" in capsys.readouterr().err

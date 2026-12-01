@@ -375,6 +375,15 @@ box of limited height, which opens at the hottest line. Functions
 whose region is not in the table - left out by `--include`, say - are listed
 in a separate **Line profile** section instead.
 
+A run of several ranks with MPI regions (`profile_mpi_calls=True` or the C++
+wrappers) gets an **MPI waits and what-if** section: how much of the MPI time
+is waiting for a late partner rather than moving data, which rank and region
+the others waited for, and what making each region twice as fast would save
+the whole run - the short form of [`waits`](#scope-profiler-waits) and
+[`what-if`](#scope-profiler-what-if). Regions that report work (`sp.work`) add
+the `work` and `time/work` columns to the table and a **Time per unit of work**
+chart.
+
 **Several files** get a comparison report instead, with the first file as the
 baseline. It lists the runs with their wall times, shows what changed in each
 run against the baseline - the largest own-time improvements and regressions,
@@ -383,7 +392,11 @@ duration in every run side by side, matched by call path, with a switch between
 total, own, per-call time and calls and an ordering by largest change. A full
 report for each run is written next to the comparison, as
 `<output>-<index>-<label>.html`, and linked from its run table; pass
-`--no-individual-reports` to skip them.
+`--no-individual-reports` to skip them. When the runs cover three or more
+rank counts (or thread counts), a **Scaling model** section fits each region's
+time over them, as [`scaling-model`](#scope-profiler-scaling-model) does, and
+says where another region would take over and where the run's parallel
+efficiency would fall below 50 %.
 
 Metadata is always retained in the report. With `scope-profiler[pproc]`
 installed, reports also embed interactive Plotly charts; pass `--no-charts` for
@@ -602,12 +615,13 @@ The command writes, below the `-o` directory (the Astro project):
   page shows. A **run page** has everything `scope-profiler report` shows for one run: the
   headline numbers and findings, the ranked hotspots, the region statistics table (call tree,
   sortable columns, trend lines, and per region its call site, tags, per-rank breakdown and line
-  profile), load balance and the rank comparison matrix, the line profiles of regions outside
-  the table, hardware counters, the charts, and the metadata. A **case page** has what the
+  profile), load balance and the rank comparison matrix, the MPI waits and what-if section, the
+  line profiles of regions outside the table, hardware counters, the charts, and the metadata. A **case page** has what the
   report shows for a comparison: the runs table (folded after the first twelve runs), what changed
   between two runs (headline numbers and the largest improvements and regressions), the durations
   table of every region in them (switchable between total, own and per-call time and calls, in
-  call tree order or by the size of the change), and the speedup, weak-scaling, change and
+  call tree order or by the size of the change), the scaling model (three or more run sizes),
+  and the speedup, weak-scaling, change and
   duration charts, and the rank imbalance and rank heatmap charts over the compared runs. A study
   can have hundreds of runs, so the reader **picks the two runs** to compare, a baseline and a
   candidate (kept in the URL, so a comparison can be shared); a study of up to twelve runs can
@@ -953,7 +967,8 @@ scaling charts work on the code's runs as on any other profile.
 
 ```text
 usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
-                                    [--from-iteration N] [-q]
+                                    [--from-iteration N]
+                                    [--work SECTION=N [SECTION=N ...]] [-q]
                                     inputs [inputs ...]
 ```
 
@@ -963,6 +978,7 @@ usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
 | `-o`, `--output`   | HDF5 file to write (default: `profiling_data.h5`)                        |
 | `--label`          | Name of the run in summaries, charts and exports (default: the output file's stem) |
 | `--from-iteration` | Leave out the blocks headed by an iteration before `N`, e.g. a warm-up; blocks without an `iteration = N` header are always kept |
+| `--work`           | The work one call of a section does on one rank, e.g. `push=1e6` for a million particles per step, for the section's [time per unit of work](#time-per-unit-of-work) |
 | `-q`, `--quiet`    | Do not print the summary table                                           |
 
 ```bash
