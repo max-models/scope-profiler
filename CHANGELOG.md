@@ -1,7 +1,6 @@
 # Changelog
 
-## Unreleased
-
+## 0.9.0 - 2026-12-01
 ### Added
 
 - Reports and catalogue pages show the new analyses: an **MPI waits and what-if** section on a
