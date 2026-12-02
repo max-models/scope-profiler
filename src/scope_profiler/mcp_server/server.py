@@ -208,6 +208,95 @@ def create_server() -> FastMCP:
         )
 
     @server.tool()
+    def what_if(
+        file_path: str,
+        regions: list[str] | None = None,
+        factor: float = 2.0,
+        top_n: int | None = 10,
+    ) -> dict:
+        """Predict how much the whole run saves when a region is made faster.
+
+        Use this to choose what to optimise next instead of taking the
+        region with the largest total time: the recorded ranks are replayed
+        with their MPI dependencies and one region sped up at a time, so a
+        region the other ranks do not wait for is predicted to save nothing.
+
+        Args:
+            file_path: A profiling file with per-call data.
+            regions: Regions to try (default: the `top_n` regions by time on
+                their busiest rank).
+            factor: How many times faster each region is made (default 2);
+                0 removes the region altogether.
+            top_n: How many regions to try when `regions` is not given.
+
+        Returns:
+            A dict with `baseline` (the replayed run time, seconds), `factor`,
+            and `regions`: per region `saved` (seconds), `saved_pct`, and
+            `naive` (its busiest-rank time times the saved share), best
+            saving first. `(MPI transfer)` is a faster network.
+        """
+        return tools.what_if(file_path, regions=regions, factor=factor, top_n=top_n)
+
+    @server.tool()
+    def mpi_waits(file_path: str, top_n: int | None = 10) -> dict:
+        """Split each rank's MPI time into waiting and transfer, and say who was late.
+
+        Use this when ranks spend a lot of time in MPI: it says whether that
+        time is waiting for a late partner (a load-balance problem) or
+        transfer (a communication problem), and which rank and region the
+        others waited for.
+
+        Args:
+            file_path: A profiling file with MPI regions (profile_mpi_calls
+                or the C++ wrappers) and per-call data.
+            top_n: Maximum rows of `blame` (default 10).
+
+        Returns:
+            A dict with `total` (mpi, wait, transfer seconds), `operations`
+            (per operation), `blame` (late rank, region, wait caused), `ranks`
+            (per rank: waited, caused), `aligned` and `notes`.
+        """
+        return tools.mpi_waits(file_path, top_n=top_n)
+
+    @server.tool()
+    def scaling_model(
+        paths: list[str],
+        x_field: str = "num_ranks",
+        predict: list[float] | None = None,
+        metric: str = "max",
+        top_n: int | None = 8,
+    ) -> dict:
+        """Fit how each region's time grows with the run size, and predict larger runs.
+
+        Use this on the profiles of a scaling series (three or more run
+        sizes) to see which region will dominate at scale and where the
+        run's parallel efficiency drops below 50 %.
+
+        Args:
+            paths: One profile per run size (repeated runs of a size are
+                averaged).
+            x_field: The run size: "num_ranks" (default), "num_nodes",
+                "omp_num_threads", "total_cores" or a numeric metadata field.
+            predict: Run sizes to predict at (default: 2x, 4x and 16x the
+                largest run).
+            metric: A region's time on a run: "max" (slowest rank, default)
+                or "mean" over ranks.
+            top_n: Model the regions with the most time on the largest run.
+
+        Returns:
+            A dict with `regions` (per region: `formula`, coefficients,
+            `error`, `serial_fraction`, `predictions`), `run` (the whole
+            run's model), `crossover` and `efficiency_limit`.
+        """
+        return tools.scaling_model(
+            paths,
+            x_field=x_field,
+            predict=predict,
+            metric=metric,
+            top_n=top_n,
+        )
+
+    @server.tool()
     def run_benchmark(config_path: str, label: str = "candidate") -> dict:
         """Run a TOML benchmark config with repeated profiles and correctness.
 

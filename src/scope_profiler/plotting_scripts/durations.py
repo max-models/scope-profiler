@@ -38,6 +38,8 @@ _DURATION_METRICS: dict[str, tuple[str, str]] = {
     "total": ("total_duration_seconds", "Total duration (seconds)"),
     "first": ("first_duration_seconds", "First call duration (seconds)"),
     "last": ("last_duration_seconds", "Last call duration (seconds)"),
+    # The time of the calls that reported work (sp.work) over that work.
+    "per_work": ("per_work_seconds", "Time per unit of work (seconds)"),
 }
 
 # Metrics that come from call order rather than from the pooled duration
@@ -71,6 +73,18 @@ def _pooled_metric_value(
     member_names = [name for name in member_names if name in run]
     if not member_names:
         return float("nan")
+    if stat_key == "per_work_seconds":
+        from scope_profiler.region import combine_work_totals
+
+        totals = combine_work_totals(
+            data.work_totals
+            for name in member_names
+            for rank, data in run.get_region(name).regions.items()
+            if ranks is None or rank in ranks
+        )
+        if totals is None or not totals[0]:
+            return float("nan")
+        return totals[1] / totals[0]
     if stat_key in _FIRST_LAST_STATS:
         pair = _pooled_first_last_duration(
             [run.get_region(name) for name in member_names],

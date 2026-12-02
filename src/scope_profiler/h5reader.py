@@ -430,18 +430,22 @@ def _read_aggregate_regions(h5file):
             "aggregate_exclusives",
         )
     ]
+    work = index["aggregate_work"][()] if "aggregate_work" in index else None
     for row, values in enumerate(zip(*(array for _, array in fields))):
         region_id, rank, count, total, minimum, maximum, exclusive = values
+        aggregate = {
+            "count": int(count),
+            "total": int(total),
+            "minimum": int(minimum),
+            "maximum": int(maximum),
+            "exclusive": int(exclusive),
+        }
+        if work is not None and np.isfinite(work[row]):
+            aggregate["work"] = float(work[row])
         per_region[names[int(region_id)]][int(rank)] = Region(
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
-            aggregate={
-                "count": int(count),
-                "total": int(total),
-                "minimum": int(minimum),
-                "maximum": int(maximum),
-                "exclusive": int(exclusive),
-            },
+            aggregate=aggregate,
         )
     return per_region, names, {}
 

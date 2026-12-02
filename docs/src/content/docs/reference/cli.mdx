@@ -198,8 +198,8 @@ glance.
 usage: scope-profiler inspect [-h] [--include INCLUDE [INCLUDE ...]]
                               [--exclude EXCLUDE [EXCLUDE ...]]
                               [--ranks RANKS [RANKS ...]]
-                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,name}] [--full]
-                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance} [...]]
+                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,per_work,name}] [--full]
+                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance,work,per_work} [...]]
                               [--source NAME [NAME ...]] [--top N]
                               [--metadata-only | --regions-only]
                               files [files ...]
@@ -235,7 +235,31 @@ Example output:
 
 <Code code={inspectSummary} lang="text" />
 
-Region durations are in seconds, aggregated over the selected ranks. See
+Region durations are in seconds, aggregated over the selected ranks.
+
+### Time per unit of work
+
+A region that reports how much work its calls did - particles pushed, cells
+updated, unknowns solved - gets two more columns: `work`, the total, and
+`time/work [s]`, the time of those calls divided by it. Runs of different sizes,
+and different codes, then compare per particle-step rather than per call:
+
+```python
+import scope_profiler as sp
+
+with sp.work(n_particles, "particle-steps"), push:
+    push_particles()
+```
+
+`sp.work(amount, unit)` is `sp.metadata(work=amount, work_unit=unit)`, so the
+`metadata` of a decorator works as well
+(`@sp.profile(metadata=lambda particles: {"work": len(particles)})`). Every
+call completed inside the scope reports the amount, nested regions included.
+Calls without a `work` value count towards neither the work nor its time. Sort
+by it with `--sort per_work`, and compare it with `diff --metric per_work`. It
+needs per-call data, so not `aggregation_mode`.
+
+See
 [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) for what each metadata field means.
 
 ### Showing a region's source
@@ -351,6 +375,15 @@ box of limited height, which opens at the hottest line. Functions
 whose region is not in the table - left out by `--include`, say - are listed
 in a separate **Line profile** section instead.
 
+A run of several ranks with MPI regions (`profile_mpi_calls=True` or the C++
+wrappers) gets an **MPI waits and what-if** section: how much of the MPI time
+is waiting for a late partner rather than moving data, which rank and region
+the others waited for, and what making each region twice as fast would save
+the whole run - the short form of [`waits`](#scope-profiler-waits) and
+[`what-if`](#scope-profiler-what-if). Regions that report work (`sp.work`) add
+the `work` and `time/work` columns to the table and a **Time per unit of work**
+chart.
+
 **Several files** get a comparison report instead, with the first file as the
 baseline. It lists the runs with their wall times, shows what changed in each
 run against the baseline - the largest own-time improvements and regressions,
@@ -359,7 +392,11 @@ duration in every run side by side, matched by call path, with a switch between
 total, own, per-call time and calls and an ordering by largest change. A full
 report for each run is written next to the comparison, as
 `<output>-<index>-<label>.html`, and linked from its run table; pass
-`--no-individual-reports` to skip them.
+`--no-individual-reports` to skip them. When the runs cover three or more
+rank counts (or thread counts), a **Scaling model** section fits each region's
+time over them, as [`scaling-model`](#scope-profiler-scaling-model) does, and
+says where another region would take over and where the run's parallel
+efficiency would fall below 50 %.
 
 Metadata is always retained in the report. With `scope-profiler[pproc]`
 installed, reports also embed interactive Plotly charts; pass `--no-charts` for
@@ -461,7 +498,17 @@ its workflow fetch the profiling files, run this command and deploy.
 ```bash
 scope-profiler site catalogue.yaml -o docs
 scope-profiler site catalogue.yaml --check   # only validate the manifest
+scope-profiler site profiling.yaml -o docs --section profiling   # a section of a code's docs
 ```
+
+A catalogue does not need a site of its own: `--section profiling` writes it into
+`src/content/docs/profiling/` and `public/profiling/` of any Astro/Starlight site, such as a
+code's documentation, which then lists it in its sidebar with
+`{ label: 'Profiling', items: [{ autogenerate: { directory: 'profiling', collapsed: true } }] }`.
+The site needs the npm packages `@scope-profiler/plotly` and `plotly.js-dist-min` (the command
+prints a note when its `package.json` lacks them), and the generated directories belong in its
+`.gitignore`: `src/content/docs/profiling/`, `public/profiling/` and
+`src/components/scope-profiler/`.
 
 The manifest lists *cases*, each a set of runs shown together:
 
@@ -523,7 +570,25 @@ one's directory name goes, and every directory holding runs is an execution.
 
 A `meta.yml` in an execution's directory (the `meta` key names another file) may give its `label`,
 `date` and `info`, so a nightly job only has to drop its files, and a `meta.yml`, into a new
-directory.
+directory. A case folder that [`scope-profiler jobs`](/scope-profiler/guide/jobs/) packaged is an
+execution as it stands: with `path: "<label>/{execution}/run*/profiling_data.h5"` its
+`case_metadata.json` gives the date, commit, branch and cluster (never the host or environment it
+also records), and the runs that left no profile are listed as failed runs, with their job state.
+
+A run is named by its label in the manifest, else by the label in its profile or its file name,
+unless that says nothing (`profiling_data`, `run01`) or another run of the case has the same name:
+then by what its profile recorded, its ranks and threads (`np4`, `np4 x 2 threads`), and the
+variant of its launch from the `metadata` of a profiling job (`np4 · cupy`); runs that still share
+a name get their folder's name added. When the runs of a case differ in variant, its scaling
+charts are drawn once per variant, since a speedup from a CPU run to a GPU run measures two codes.
+
+Executions on different machines are never compared with each other. An execution's machine is
+the `cluster`, `machine` or `system` in its metadata, else the processor its profiles recorded.
+The chart of the executions over time has a line per run and machine, the comparison page opens
+on the newest execution and the previous one on its machine, and every execution lists the runs
+that got slower or faster than in the previous execution on its machine by more than
+`regression` (a fraction, 0.1 by default, per case or under `defaults`; `false` turns it off),
+as `slower than <execution>: np4 +23%` in its row of the executions table and in its metadata.
 
 Each execution has an `id` (default: its `label` or `date`), an optional `label`, `date` and
 `info`, and its own `runs`. The case keeps one sidebar entry; its page is the latest execution
@@ -545,17 +610,18 @@ each entry a path (shown with syntax highlighting), a link, or both:
 
 The command writes, below the `-o` directory (the Astro project):
 
-- `src/content/docs/catalogue/`: an index of the cases, a page per case and a page per run. Each
+- `src/content/docs/catalogue/` (or the `--section`): an index of the cases, a page per case and a page per run. Each
   page is an MDX file made of components, with a JSON data file next to it that holds what the
   page shows. A **run page** has everything `scope-profiler report` shows for one run: the
   headline numbers and findings, the ranked hotspots, the region statistics table (call tree,
   sortable columns, trend lines, and per region its call site, tags, per-rank breakdown and line
-  profile), load balance and the rank comparison matrix, the line profiles of regions outside
-  the table, hardware counters, the charts, and the metadata. A **case page** has what the
+  profile), load balance and the rank comparison matrix, the MPI waits and what-if section, the
+  line profiles of regions outside the table, hardware counters, the charts, and the metadata. A **case page** has what the
   report shows for a comparison: the runs table (folded after the first twelve runs), what changed
   between two runs (headline numbers and the largest improvements and regressions), the durations
   table of every region in them (switchable between total, own and per-call time and calls, in
-  call tree order or by the size of the change), and the speedup, weak-scaling, change and
+  call tree order or by the size of the change), the scaling model (three or more run sizes),
+  and the speedup, weak-scaling, change and
   duration charts, and the rank imbalance and rank heatmap charts over the compared runs. A study
   can have hundreds of runs, so the reader **picks the two runs** to compare, a baseline and a
   candidate (kept in the URL, so a comparison can be shared); a study of up to twelve runs can
@@ -565,7 +631,7 @@ The command writes, below the `-o` directory (the Astro project):
   product, for the axes the runs differ in (`speedup_x` in the manifest picks the one a case
   opens on), and the durations chart of a run has a "stack children" checkbox, as in
   `scope-profiler plot durations --stack-children`.
-- `public/catalogue/`: the chart data, as the plot-data JSON that `scope-profiler export
+- `public/catalogue/` (or the `--section`): the chart data, as the plot-data JSON that `scope-profiler export
   plot-data` writes (a file per x-axis for the scaling charts), and an `index.json` of the cases.
 
 The text of the pages, the findings, the classification of changes and the hotspot ranking come
@@ -573,14 +639,17 @@ from the same code as the HTML report's (`scope_profiler.report_model`), so the 
 drift apart. A study's runs are not listed in the sidebar, which has one entry per case; the case page lists them, and each run
 page links the runs either side. Every chart has linear, log2 and log10 scales for its numeric axes.
 
-The Astro project draws the data with the components in
-`src/components/report/` (the template has them) and the charts with
+- `src/components/scope-profiler/`: the components the pages are made of. They ship with
+  scope-profiler and are copied on every run, so the pages and the components that draw them
+  always come from the same version.
+
+The components draw the charts with
 [`@scope-profiler/plotly`](https://www.npmjs.com/package/@scope-profiler/plotly), in the colours
 of the site's theme. As in the report, the filter bar at the top of a page filters the regions of
 every table and chart, a click on a region highlights it everywhere, and the Regions and Depth
 sliders limit what the charts draw.
 
-Both generated directories are replaced on every run, but only when a previous run wrote them
+The generated directories are replaced on every run, but only when a previous run wrote them
 (they hold a `.scope-profiler-site` marker); any other content there is never deleted, and
 `--no-clean` writes into the directories as they are. A published page shows only metadata that
 identifies the run (time, platform, chip, versions, threads, ranks, nodes), never the host, user
@@ -600,7 +669,7 @@ two configs, two job sizes - shows up as a single table.
 usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
                            [--exclude EXCLUDE [EXCLUDE ...]]
                            [--ranks RANKS [RANKS ...]]
-                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,calls}]
+                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,calls,per_work}]
                            [--sort {delta,pct,name}] [--threshold PCT]
                            [--top N]
                            file_a file_b
@@ -611,7 +680,7 @@ usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
 | `--include`       | Only compare regions matching these regex patterns                       |
 | `--exclude`       | Skip regions matching these regex patterns                               |
 | `--ranks`         | Restrict the statistics to these ranks, e.g. `0 2` or `0-3`              |
-| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance` or `calls` |
+| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance`, `calls` or `per_work` (time per unit of reported work, see [Time per unit of work](#time-per-unit-of-work)) |
 | `--sort`          | Order regions by descending `|delta|` (default), descending `|delta %|`, or `name` |
 | `--threshold`     | Only show regions whose absolute percent change is at least this many percent |
 | `--top`           | Print only the first `N` regions in `--sort` order                       |
@@ -644,6 +713,168 @@ the whole-run change is beyond or within its noise. `check` takes globs the
 same way and does not count a regression within the noise as a violation, and
 `--json` (like the MCP `compare_profiles` tool, which accepts lists of paths)
 adds `noise` and `significant` to every region.
+
+## `scope-profiler scaling-model`
+
+Fit how each region's time grows with the run size, from the profiles of a
+scaling series, and predict larger runs. Every region gets one term of the
+performance-model normal form of Extra-P (Calotoiu et al., SC'13):
+
+```text
+t(p) = c0 + c1 * p^i * log2(p)^j
+```
+
+with `i` from -1 to 2 (negative exponents for the shrinking time of a strong
+scaling study, positive ones for growing communication) and `j` in 0, 1, 2. The
+term that best predicts each run from the others wins (leave-one-out), not the
+one that best passes through the points.
+
+```text
+usage: scope-profiler scaling-model [-h] [--x FIELD] [--predict P [P ...]]
+                                    [--include REGEX [REGEX ...]]
+                                    [--exclude REGEX [REGEX ...]]
+                                    [--metric {max,mean}] [--top N] [--json]
+                                    files [files ...]
+```
+
+| Flag        | Description                                                              |
+| ----------- | ------------------------------------------------------------------------ |
+| `files`     | The profiles of the series (globs allowed), at three or more run sizes; repeated runs of one size are averaged |
+| `--x`       | The run size `p`: `num_ranks` (default), `num_nodes`, `omp_num_threads`, `total_cores` or any numeric metadata field |
+| `--predict` | Run sizes to predict at (default: 2x, 4x and 16x the largest run); more than 4x the largest is marked as an extrapolation |
+| `--metric`  | A region's time on a run: its slowest rank's total (`max`, default, what the other ranks wait for) or the mean over ranks |
+| `--top`     | Model the `N` regions with the most time on the largest run (default 8, `0` for all) |
+| `--json`    | Print the models, predictions and findings as JSON                      |
+
+```bash
+scope-profiler scaling-model 'runs/np*.h5' --predict 512 2048
+```
+
+```text
+Scaling models, p = num_ranks (1, 2, 4, 8, 16)
+  ╭───────────────┬──────────────────────┬─────────┬──────────┬─────────────┬──────────────╮
+  │ region        │ model                │ error   │ serial   │ t(512) [s]  │ t(2048) [s]  │
+  ├───────────────┼──────────────────────┼─────────┼──────────┼─────────────┼──────────────┤
+  │ push          │ 8 * p^(-1)           │ 0.0%    │ 0.0%     │ 0.01562*    │ 0.003906*    │
+  │ halo_exchange │ 0.05 * log2(p)       │ 0.0%    │ -        │ 0.45*       │ 0.55*        │
+  │ (whole run)   │ 1.316 + 7.7 * p^(-1) │ 2.5%    │ 14.6%    │ 1.331*      │ 1.32*        │
+  ╰───────────────┴──────────────────────┴─────────┴──────────┴─────────────┴──────────────╯
+  At num_ranks = 32, halo_exchange is predicted to take more time than push.
+  The whole run's parallel efficiency is predicted to fall below 50% at num_ranks = 8 (49%).
+```
+
+Below the table: the run size at which another region overtakes the one that
+takes the most time on the largest run, and the one at which the whole run's
+parallel efficiency (`t(p0) p0 / (t(p) p)`, from the model of its setup-to-finalize
+time) falls below 50 %. `serial` is Amdahl's serial fraction of a shrinking
+region, `c0 / t(p_min)`. Three run sizes are the minimum; with five or more the
+choice of model means something. From Python:
+`scope_profiler.scaling_model.scaling_models(runs)` returns the same as `--json`.
+
+## `scope-profiler waits`
+
+The imbalance charts show that ranks wait in MPI; `waits` says why. It splits
+every rank's time in each MPI call into **waiting** for the last partner to
+arrive, which no faster network would save, and **transfer**, then charges the
+waiting to the rank that arrived late and to the region it was in (the
+innermost one) while the others waited.
+
+```text
+usage: scope-profiler waits [-h] [--align {auto,none,collectives}] [--top N]
+                            [--json]
+                            file
+```
+
+| Flag      | Description                                                                |
+| --------- | -------------------------------------------------------------------------- |
+| `file`    | A profile with MPI regions, recorded with `profile_mpi_comm` / `profile_mpi_calls=True` or the C++ wrappers |
+| `--align` | Clock alignment: `none` (the timestamps as recorded, right on one node), `collectives` (every rank lined up on the exits of barriers and allreduces) or `auto` (default: align when the run used more than one node) |
+| `--top`   | Rows of the blame and rank tables (default 10)                             |
+| `--json`  | Print the analysis as JSON                                                 |
+
+```text
+Who the others waited for
+  ╭─────────────┬───────────────────┬──────────────────────┬──────────────────┬─────────╮
+  │ late rank   │ in region         │ caused waiting [s]   │ of all waiting   │ waits   │
+  ├─────────────┼───────────────────┼──────────────────────┼──────────────────┼─────────┤
+  │ 2           │ push              │ 0.274921             │ 84.6%            │ 15      │
+  │ 0           │ (outside regions) │ 0.0254766            │ 7.8%             │ 5       │
+  ╰─────────────┴───────────────────┴──────────────────────┴──────────────────┴─────────╯
+```
+
+How the calls are matched:
+
+- **Collectives**: the k-th call of an operation on a communicator (and root)
+  is matched across the ranks that make it. In barrier, allreduce, allgather
+  and alltoall everyone waits for the last rank to arrive; in bcast and scatter
+  the others wait for the root; in reduce and gather the root waits for the
+  last contribution.
+- **Point to point**: a blocking `recv`, or the `wait` of an `irecv`, from a
+  known source with a known tag is matched with that source's send to this rank
+  with that tag, in order (MPI's non-overtaking rule), and waits until the
+  sender enters its send (a late sender). Receives from any source or with any
+  tag are counted as transfer.
+
+On one node every rank reads the same monotonic clock. Across nodes the clocks
+differ by an unknown offset, estimated per rank as the median difference of its
+barrier and allreduce exits to the lowest rank's, which all ranks leave together
+up to the latency of the last message. `(outside regions)` is time the late
+rank spent in no region: instrument more of the step to name it. From Python:
+`scope_profiler.mpi_waits.analyse_mpi_waits(results)`.
+
+## `scope-profiler what-if`
+
+The largest region is not always the one worth optimising. When the other
+ranks wait for one slow rank, speeding up a region only the fast ranks spend
+time in saves nothing, and speeding up the slow rank's part can save more than
+its share suggests. `what-if` answers from one recorded run, without running it
+again: it replays every rank's timeline with a region made `--factor` times
+faster, keeping the dependencies between the ranks, and ranks the regions by
+what the whole run would save.
+
+```text
+usage: scope-profiler what-if [-h] [--regions NAME [NAME ...]]
+                              [--factor FACTOR] [--top N]
+                              [--align {auto,none,collectives}] [--json]
+                              file
+```
+
+| Flag        | Description                                                                 |
+| ----------- | --------------------------------------------------------------------------- |
+| `file`      | A profile with per-call data; MPI regions (as for `waits`) make the replay follow the ranks' dependencies |
+| `--regions` | Regions to try (default: the `--top` regions by time on their busiest rank) |
+| `--factor`  | How many times faster (default 2); `inf` removes the region                 |
+| `--top`     | How many regions to try by default (default 10)                             |
+| `--align`   | Clock alignment across nodes, as for [`waits`](#scope-profiler-waits)       |
+| `--json`    | Print the predictions as JSON                                               |
+
+```text
+What if a region were 2x faster (replayed run: 0.093 s)
+  ╭────────────────┬─────────────────┬──────────────┬──────────────────────╮
+  │ region         │ run saves [s]   │ of the run   │ naive estimate [s]   │
+  ├────────────────┼─────────────────┼──────────────┼──────────────────────┤
+  │ slow           │ 0.045           │ 48.4%        │ 0.045                │
+  │ (MPI transfer) │ 0.0015          │ 1.6%         │ 0.0015               │
+  │ fast           │ 0               │ 0.0%         │ 0.015                │
+  ╰────────────────┴─────────────────┴──────────────┴──────────────────────╯
+```
+
+The timeline of each rank is cut at its MPI calls. Each compute segment
+shrinks by the time it spent in the region times `1 - 1/factor`; each MPI call
+keeps its measured transfer time (its time minus its waiting, as `waits`
+splits it) but ends only once its partners allow: an allreduce or barrier when
+the last rank has arrived, a bcast when the root has, a reduce's root when
+every contribution has, a receive when its sender has entered the send. The
+run's time is that of its slowest rank, and the saving is measured against the
+replay of the run as recorded. `(MPI transfer)` makes every transfer faster
+instead: a faster network. The naive estimate is the region's time on its
+busiest rank times `1 - 1/factor`, what "optimise the biggest region" assumes.
+
+It assumes the region's work scales with the factor and nothing else changes
+(no new contention, the same messages); point-to-point dependencies other than
+the matched receives are not followed. This is causal profiling (as in Coz),
+done offline on the recorded timeline. From Python:
+`scope_profiler.what_if.what_if(results)`.
 
 ## `scope-profiler check`
 
@@ -715,6 +946,57 @@ exit code is 1 only when it was named with `--import`). In Python,
 `sp.opt_in_tags()` returns the same tag-to-regions map for whatever is
 imported.
 
+## `scope-profiler import-timers`
+
+Bring another code's own timers into scope-profiler. Many simulation codes keep a
+flat map of section timers - a running total and a call count per section - and
+print it every so many iterations, one file per MPI rank:
+
+```text
+iteration = 100
+Section `push` : 1.25 s. called 400 times or 3.125 ms/call
+Section `field solve` : 0.5 s. called 400 times or 1.25 ms/call
+
+iteration = 200
+...
+```
+
+`import-timers` sums the blocks of each file and writes one HDF5 profile, so
+`inspect`, `diff` (also over globs of repeated runs), `check`, `report` and the
+scaling charts work on the code's runs as on any other profile.
+
+```text
+usage: scope-profiler import-timers [-h] [-o OUTPUT] [--label LABEL]
+                                    [--from-iteration N]
+                                    [--work SECTION=N [SECTION=N ...]] [-q]
+                                    inputs [inputs ...]
+```
+
+| Flag               | Description                                                              |
+| ------------------ | ------------------------------------------------------------------------ |
+| `inputs`           | Timer files, and/or directories whose files are named `<stem>_<rank>` (an extension is allowed, e.g. `timer_3`, `timers_00003.txt`); the number is the file's rank, and a single file without one is rank 0 |
+| `-o`, `--output`   | HDF5 file to write (default: `profiling_data.h5`)                        |
+| `--label`          | Name of the run in summaries, charts and exports (default: the output file's stem) |
+| `--from-iteration` | Leave out the blocks headed by an iteration before `N`, e.g. a warm-up; blocks without an `iteration = N` header are always kept |
+| `--work`           | The work one call of a section does on one rank, e.g. `push=1e6` for a million particles per step, for the section's [time per unit of work](#time-per-unit-of-work) |
+| `-q`, `--quiet`    | Do not print the summary table                                           |
+
+```bash
+scope-profiler import-timers timer/ -o baseline.h5
+scope-profiler import-timers timer/ -o candidate.h5 --from-iteration 100
+scope-profiler diff baseline.h5 candidate.h5
+```
+
+A flat timer measures totals and call counts only, so the profile is stored in
+the aggregate layout: it has no timeline (no Gantt chart, flame chart or
+stacked durations), the minimum and maximum call durations are the mean, and
+each section's whole time counts as exclusive, since the timers do not record
+how sections nest. Totals, call counts, means, rank imbalance, speedups and
+region diffs are exact. The whole-run line of `diff` needs the run's wall time,
+which flat timers do not record. From Python:
+`scope_profiler.flat_timers.load_flat_timers("timer/")` returns the
+`ProfilingResults` directly.
+
 ## `scope-profiler plot`
 
 Post-process one or more HDF5 profiling files and render a named plot or plot
@@ -784,6 +1066,7 @@ scope-profiler plot perf_events perf_events_example.h5 \
 | `--metric`           | imbalance  | Per-call duration statistic plotted per rank: any of `avg`, `min`, `max`, `total` (default: `total`) |
 | `--metric`           | likwid     | Name of the LIKWID derived metric or raw event to plot, e.g. `CPI`, `MFlops/s` |
 | `--x`                | speedup, weak_scaling, weak_scaling_efficiency, scaling_efficiency | X-axis: `num_ranks` (default), `num_nodes`, `omp_num_threads`, `total_cores`, or any other metadata field |
+| `--loglog`           | speedup    | Base-2 log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and a wide range of resources stays readable. Needs a numeric `--x` (`num_ranks`, `num_nodes`, `omp_num_threads`, `total_cores`) |
 | `--work-per-rank`    | weak_scaling_efficiency | Work per rank in each file, in the order the files are given, in any unit (grid cells, particles, unknowns). Checked to be equal across the files: weak-scaling efficiency compares runs that each do the same work, so unequal values are an error rather than a misleading curve |
 
 When `-o/--output` is supplied, the CLI saves one `<name>_plot.png` per plot
@@ -826,7 +1109,7 @@ scope-profiler export plot-data run_1.h5 run_2.h5 -o data \
 With JSON, each data file includes a `colors` map matching the plot colors.
 `plot-data` supports the same data-selection flags as `plot`, plus `--plots`,
 `--format`, `--metrics`, `--bins`, `--imbalance-metric`, `--likwid-metric`,
-and `--x`.
+`--x` and `--loglog` (recorded as `options.loglog` in the speedup JSON).
 
 ### Exporting to `.prof` for snakeviz
 

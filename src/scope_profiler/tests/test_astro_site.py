@@ -298,11 +298,13 @@ def test_pages_link_to_each_other_with_the_base_path(tmp_path):
     assert "[← Poisson solver](/cat/catalogue/solvers/poisson-solver/)" in run
     # The components are imported relative to the page, however deep it is.
     assert (
-        'import Summary from "../../../../../components/report/Summary.astro";' in run
+        'import Summary from "../../../../../components/scope-profiler/Summary.astro";'
+        in run
     )
     single = (content / "single-run" / "only-run.mdx").read_text()
     assert (
-        'import Summary from "../../../../components/report/Summary.astro";' in single
+        'import Summary from "../../../../components/scope-profiler/Summary.astro";'
+        in single
     )
     # The runs table links each run's page; chart data is addressed from the site
     # root, and the component adds the base path.
@@ -655,6 +657,95 @@ def test_site_command_takes_the_base_path_from_the_command_line(tmp_path):
     assert "(/x/catalogue/single-run/)" in (out / CONTENT / "index.mdx").read_text()
 
 
+def test_a_section_puts_the_catalogue_into_a_part_of_a_docs_site(tmp_path):
+    _write_profiles(tmp_path / "data")
+    out = tmp_path / "docs"
+
+    build_site(load_manifest(_manifest(tmp_path, BASIC)), out, section="profiling")
+
+    index = (out / "src/content/docs/profiling/index.mdx").read_text()
+    assert "[Single run](/cat/profiling/single-run/)" in index
+    assert (out / "public/profiling/index.json").is_file()
+    assert not (out / CONTENT).exists()
+    data = json.loads(
+        (
+            out / "src/content/docs/profiling/solvers/poisson-solver.data.json"
+        ).read_text()
+    )
+    assert data["charts"]["panels"][0]["src"].startswith("/profiling/solvers/")
+
+
+def test_a_section_must_be_a_path_of_slugs(tmp_path):
+    _write_profiles(tmp_path / "data")
+    manifest = load_manifest(_manifest(tmp_path, BASIC))
+
+    with pytest.raises(SiteError, match="section must be lowercase"):
+        build_site(manifest, tmp_path / "docs", section="My Profiles")
+    build_site(manifest, tmp_path / "docs", section="/reference/profiling/")
+    assert (tmp_path / "docs/src/content/docs/reference/profiling/index.mdx").is_file()
+
+
+def test_the_components_are_copied_into_the_project(tmp_path):
+    _write_profiles(tmp_path / "data")
+    out = tmp_path / "docs"
+    components = out / "src/components/scope-profiler"
+    components.mkdir(parents=True)
+    (components / "Stale.astro").write_text("old")
+    (components / MARKER).write_text("")
+
+    build_site(load_manifest(_manifest(tmp_path, BASIC)), out)
+
+    assert (components / "Summary.astro").is_file()
+    assert (components / "report.css").is_file()
+    assert not (components / "Stale.astro").exists()
+
+
+def test_components_written_by_hand_are_not_replaced(tmp_path):
+    _write_profiles(tmp_path / "data")
+    out = tmp_path / "docs"
+    (out / "src/components/scope-profiler").mkdir(parents=True)
+    (out / "src/components/scope-profiler/Mine.astro").write_text("mine")
+
+    with pytest.raises(SiteError, match="was not written by scope-profiler site"):
+        build_site(load_manifest(_manifest(tmp_path, BASIC)), out)
+
+
+def test_missing_npm_packages_are_a_note(tmp_path):
+    _write_profiles(tmp_path / "data")
+    out = tmp_path / "docs"
+    out.mkdir()
+    (out / "package.json").write_text(
+        json.dumps({"dependencies": {"plotly.js-dist-min": "^4.2.0"}})
+    )
+    manifest = load_manifest(_manifest(tmp_path, BASIC))
+
+    result = build_site(manifest, out)
+    assert any("@scope-profiler/plotly" in note for note in result.notes)
+
+    (out / "package.json").write_text(
+        json.dumps(
+            {
+                "dependencies": {
+                    "plotly.js-dist-min": "^4.2.0",
+                    "@scope-profiler/plotly": "^0.4.0",
+                }
+            }
+        )
+    )
+    assert not any("npm" in note for note in build_site(manifest, out).notes)
+
+
+def test_site_command_takes_the_section(tmp_path):
+    _write_profiles(tmp_path / "data")
+    manifest = _manifest(tmp_path, BASIC)
+    out = tmp_path / "docs"
+
+    assert (
+        cli_main(["site", str(manifest), "-o", str(out), "--section", "profiling"]) == 0
+    )
+    assert (out / "src/content/docs/profiling/index.mdx").is_file()
+
+
 def test_site_command_check_only_validates(tmp_path, capsys):
     _write_profiles(tmp_path / "data")
     manifest = _manifest(tmp_path, BASIC)
@@ -987,6 +1078,308 @@ def test_found_executions_need_no_meta_file(tmp_path):
         ("n1", "n1", None),
         ("n2", "n2", None),
     ]
+
+
+def _labels(case, execution):
+    """The names the pages give the runs of one execution of ``case``."""
+    from dataclasses import replace
+
+    from scope_profiler.astro_site import _load_runs
+
+    return [run.label for run in _load_runs(replace(case, runs=execution.runs))]
+
+
+def _write_scaled(path, ranks, scale):
+    """Rewrite a profile of ``_write_profiles`` with every duration times ``scale``."""
+    setup = int(10_000_000 // ranks * scale)
+    solve = int(50_000_000 // ranks * scale)
+    data = {
+        rank: {"setup": ([0], [setup]), "solve": ([setup + 10], [setup + 10 + solve])}
+        for rank in range(ranks)
+    }
+    _write_sample_h5(
+        path,
+        data,
+        {
+            "mpi_size": ranks,
+            "omp_num_threads": 1,
+            "num_nodes": 1,
+            "chip_information": "Test CPU",
+        },
+    )
+
+
+def _jobs_package(
+    root,
+    stamp,
+    commit,
+    ranks=(1, 2),
+    cluster="raven",
+    variants=None,
+    failed=(),
+    scale=1,
+    **extra,
+):
+    """A case folder as ``scope-profiler jobs`` packages it: run01/profiling_data.h5, ..."""
+    folder = root / f"{stamp.replace('-', '').replace(':', '')}-{commit}-heat"
+    runs = []
+    for index, count in enumerate(ranks, start=1):
+        run = folder / f"run{index:02d}"
+        _write_profiles(run, ranks=(count,))
+        if scale != 1:
+            _write_scaled(run / f"np{count}.h5", count, scale)
+        (run / f"np{count}.h5").rename(run / "profiling_data.h5")
+        launch = {} if variants is None else {"backend": variants[index - 1]}
+        (run / "run_metadata.json").write_text(
+            json.dumps({"launch_id": index, "ntasks": count, "metadata": launch})
+        )
+        runs.append({"launch_id": index, "ntasks": count, "state": "COMPLETED"})
+    for offset, (count, state) in enumerate(failed, start=len(ranks) + 1):
+        runs.append(
+            {
+                "launch_id": offset,
+                "ntasks": count,
+                "state": state,
+                "failed": True,
+                "log_tail": "Killed: out of time",
+            }
+        )
+    (folder / "case_metadata.json").write_text(
+        json.dumps(
+            {
+                "general_information": {"label": "heat", "time_date_utc": stamp},
+                "software_information": {
+                    "git_commit": commit + "9" * 32,
+                    "git_branch": "devel",
+                    "git_repository": "/home/secret/heat",
+                },
+                "hardware_information": {
+                    "cluster": {"name": cluster},
+                    "submit_host": "secret-host",
+                },
+                "scheduler": "slurm",
+                "metadata": extra,
+                "runs": runs,
+            }
+        )
+    )
+    return folder
+
+
+def test_packages_of_profiling_jobs_are_executions(tmp_path):
+    _jobs_package(tmp_path / "heat", "2026-11-16T22:00:00+00:00", "aaaa1111")
+    _jobs_package(
+        tmp_path / "heat", "2026-11-17T22:00:00+00:00", "bbbb2222", grid="64^3"
+    )
+    text = (
+        "cases:\n  - title: Heat\n    executions:\n"
+        '      path: "heat/{execution}/run*/profiling_data.h5"\n'
+    )
+
+    manifest = load_manifest(_manifest(tmp_path, text))
+
+    first, second = manifest.cases[0].executions
+    assert first.label == "2026-11-16 22:00 · aaaa1111"
+    assert first.date == "2026-11-16T22:00:00+00:00"
+    assert second.info == {
+        "commit": "bbbb2222",
+        "branch": "devel",
+        "cluster": "raven",
+        "scheduler": "slurm",
+        "grid": "64^3",
+    }
+    assert _labels(manifest.cases[0], second) == ["np1", "np2"]
+    build_site(manifest, tmp_path / "docs")
+    page = (tmp_path / "docs" / CONTENT / "heat.mdx").read_text()
+    assert "secret" not in page
+    data = (tmp_path / "docs" / CONTENT / "heat.data.json").read_text()
+    assert "secret" not in data
+
+
+def test_a_single_packaged_run_is_named_by_its_ranks(tmp_path):
+    _jobs_package(
+        tmp_path / "heat", "2026-11-16T22:00:00+00:00", "aaaa1111", ranks=(4,)
+    )
+    text = (
+        "cases:\n  - title: Heat\n    executions:\n"
+        '      path: "heat/{execution}/run*/profiling_data.h5"\n'
+    )
+
+    case = load_manifest(_manifest(tmp_path, text)).cases[0]
+
+    assert _labels(case, case.executions[0]) == ["np4"]
+
+
+JOBS_CASE = (
+    "cases:\n  - title: Heat\n    executions:\n"
+    '      path: "heat/{execution}/run*/profiling_data.h5"\n'
+)
+
+
+def test_runs_of_one_rank_count_are_told_apart_by_their_variant(tmp_path):
+    _jobs_package(
+        tmp_path / "heat",
+        "2026-11-16T22:00:00+00:00",
+        "aaaa1111",
+        ranks=(4, 4),
+        variants=["numpy", "cupy"],
+    )
+
+    case = load_manifest(_manifest(tmp_path, JOBS_CASE)).cases[0]
+
+    assert _labels(case, case.executions[0]) == ["np4 · numpy", "np4 · cupy"]
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), tmp_path / "docs")
+
+
+def test_scaling_charts_are_drawn_per_variant(tmp_path):
+    _jobs_package(
+        tmp_path / "heat",
+        "2026-11-16T22:00:00+00:00",
+        "aaaa1111",
+        ranks=(1, 2, 1, 2),
+        variants=["numpy", "numpy", "cupy", "cupy"],
+    )
+    out = tmp_path / "docs"
+
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), out)
+
+    data = json.loads((out / CONTENT / "heat.data.json").read_text())
+    titles = [panel["title"] for panel in data["charts"]["panels"]]
+    assert any(title.endswith("· numpy") for title in titles)
+    assert any(title.endswith("· cupy") for title in titles)
+    ids = [panel["id"] for panel in data["charts"]["panels"]]
+    assert len(ids) == len(set(ids))
+    for panel in data["charts"]["panels"]:
+        assert (out / "public" / panel["src"].lstrip("/")).is_file()
+
+
+def test_executions_on_other_machines_are_other_lines(tmp_path):
+    _jobs_package(tmp_path / "heat", "2026-11-15T22:00:00+00:00", "aaaa1111")
+    _jobs_package(
+        tmp_path / "heat", "2026-11-16T22:00:00+00:00", "bbbb2222", cluster="viper"
+    )
+    _jobs_package(tmp_path / "heat", "2026-11-17T22:00:00+00:00", "cccc3333")
+    out = tmp_path / "docs"
+
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), out)
+
+    data = json.loads((out / CONTENT / "heat.data.json").read_text())
+    (trend,) = [
+        json.loads((out / "public" / panel["src"].lstrip("/")).read_text())
+        for panel in data["charts"]["panels"]
+        if panel["title"] == "Executions over time"
+    ]
+    lines = {line["label"]: line["values"] for line in trend["series"]}
+    assert set(lines) == {"np1 · raven", "np2 · raven", "np1 · viper", "np2 · viper"}
+    assert lines["np1 · viper"][0] is None and lines["np1 · viper"][1] is not None
+    assert lines["np1 · raven"][1] is None
+    compare = json.loads((out / CONTENT / "heat" / "compare.data.json").read_text())
+    default = compare["report"]["dataset"]["default"]
+    assert default["base"].startswith("2026-11-15") and default["cand"].startswith(
+        "2026-11-17"
+    )
+
+
+def test_slower_and_faster_runs_are_flagged_against_the_same_machine(tmp_path):
+    _jobs_package(tmp_path / "heat", "2026-11-14T22:00:00+00:00", "aaaa1111")
+    _jobs_package(
+        tmp_path / "heat",
+        "2026-11-15T22:00:00+00:00",
+        "bbbb2222",
+        cluster="viper",
+        scale=3,
+    )
+    _jobs_package(tmp_path / "heat", "2026-11-16T22:00:00+00:00", "cccc3333", scale=1.5)
+    _jobs_package(tmp_path / "heat", "2026-11-17T22:00:00+00:00", "dddd4444", scale=1.0)
+    out = tmp_path / "docs"
+
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), out)
+
+    data = json.loads((out / CONTENT / "heat.data.json").read_text())
+    rows = {row["label"][:10]: dict(row["info"]) for row in data["executions"]}
+    # The viper execution is the first on its machine: nothing to compare with.
+    assert not any(k.startswith(("slower", "faster")) for k in rows["2026-11-15"])
+    # Compared with the raven execution before it, not with viper's.
+    assert rows["2026-11-16"]["slower than 2026-11-14 22:00 · aaaa1111"] == (
+        "np1 +50%, np2 +50%"
+    )
+    assert rows["2026-11-17"]["faster than 2026-11-16 22:00 · cccc3333"] == (
+        "np1 -33%, np2 -33%"
+    )
+    assert ["faster than 2026-11-16 22:00 · cccc3333", "np1 -33%, np2 -33%"] in data[
+        "info"
+    ]
+
+
+def test_regression_flags_can_be_turned_off(tmp_path):
+    _jobs_package(tmp_path / "heat", "2026-11-14T22:00:00+00:00", "aaaa1111")
+    _jobs_package(tmp_path / "heat", "2026-11-15T22:00:00+00:00", "bbbb2222", scale=2)
+    out = tmp_path / "docs"
+    text = JOBS_CASE.replace(
+        "    executions:", "    regression: false\n    executions:"
+    )
+
+    build_site(load_manifest(_manifest(tmp_path, text)), out)
+
+    data = json.loads((out / CONTENT / "heat.data.json").read_text())
+    assert not any(key.startswith("slower") for key, _ in data["info"])
+    with pytest.raises(SiteError, match="regression must be"):
+        load_manifest(
+            _manifest(
+                tmp_path,
+                JOBS_CASE.replace(
+                    "    executions:", "    regression: -1\n    executions:"
+                ),
+            )
+        )
+
+
+def test_failed_runs_of_a_package_are_shown(tmp_path):
+    _jobs_package(
+        tmp_path / "heat",
+        "2026-11-16T22:00:00+00:00",
+        "aaaa1111",
+        failed=[(8, "TIMEOUT")],
+    )
+    out = tmp_path / "docs"
+    manifest = load_manifest(_manifest(tmp_path, JOBS_CASE))
+
+    (execution,) = manifest.cases[0].executions
+    assert execution.failed[0]["label"] == "np8"
+    assert execution.failed[0]["state"] == "TIMEOUT"
+    build_site(manifest, out)
+    data = json.loads((out / CONTENT / "heat.data.json").read_text())
+    (row,) = data["executions"]
+    assert ["failed runs", "np8 (TIMEOUT)"] in row["info"]
+    assert ["failed runs", "np8 (TIMEOUT)"] in data["info"]
+
+
+def test_a_meta_file_overrides_the_package_metadata(tmp_path):
+    folder = _jobs_package(tmp_path / "heat", "2026-11-16T22:00:00+00:00", "aaaa1111")
+    (folder / "meta.yml").write_text("label: First night\ninfo: {system: 1 node}\n")
+    text = (
+        "cases:\n  - title: Heat\n    executions:\n"
+        '      path: "heat/{execution}/run*/profiling_data.h5"\n'
+    )
+
+    (execution,) = load_manifest(_manifest(tmp_path, text)).cases[0].executions
+
+    assert execution.label == "First night"
+    assert execution.info["system"] == "1 node"
+    assert execution.info["commit"] == "aaaa1111"
+
+
+def test_runs_with_the_same_file_name_are_told_apart_by_their_directory(tmp_path):
+    for name in ("a", "b"):
+        _write_profiles(tmp_path / "data" / "n1" / name, ranks=(2,))
+    text = (
+        "cases:\n  - title: Same\n    executions:\n"
+        '      path: "data/{execution}/*/np2.h5"\n'
+    )
+
+    case = load_manifest(_manifest(tmp_path, text)).cases[0]
+
+    assert _labels(case, case.executions[0]) == ["np2 (a)", "np2 (b)"]
 
 
 @pytest.mark.parametrize(

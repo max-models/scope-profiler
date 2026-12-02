@@ -344,6 +344,24 @@ ambiguity. For statistics-only progress reports, call `sp_get_region_stats`
 at reporting boundaries rather than every iteration; each query scans the
 recorded calls.
 
+### Time per unit of work
+
+`call sp_work(id, amount)` reports the work done by the innermost open call of
+region `id` - the cells it updated, the particles it pushed - so
+scope-profiler shows the region's total work and its time per unit of work
+next to its time (`inspect`, `diff --metric per_work`):
+
+```fortran
+call sp_begin(solve)
+call update_cells(grid)
+call sp_work(solve, real(n_cells, real64))
+call sp_end(solve)
+```
+
+`amount` is `real(real64)`. A second call before `sp_end` replaces the value;
+calls without one count towards neither the work nor its time. Outside an open
+call of the region it reports `SP_ERR_UNMATCHED_END`.
+
 ### Source locations
 
 `sp_region(name, file="solver.f90", line=42)` stores optional source metadata
@@ -556,7 +574,7 @@ combined = merge_results(read_h5("python_only.h5"), load_traces("traces/"))
 
 ```
 char[8]   "SCOPEPRF"
-int32     format version (2)
+int32     format version (3)
 int32     rank
 int64     number of regions
 per region:
@@ -568,12 +586,15 @@ per region:
     int64     number of calls
     int64[]   start timestamps, nanoseconds
     int64[]   end timestamps, nanoseconds
+    int32     1 if the calls reported work (sp_work), else 0
+    float64[] work of each call, NaN if none (only when the flag is 1)
 ```
 
 Native endianness; the reader detects and handles both. 16 bytes per recorded
-call, the same as the Python side.
+call, the same as the Python side, plus 8 for the regions that report work.
 
-The reader also accepts legacy version-1 traces without source locations.
+The reader also accepts version-1 traces without source locations and
+version-2 traces without work.
 
 ## Limitations
 

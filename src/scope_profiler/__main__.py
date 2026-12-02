@@ -63,6 +63,19 @@ The subcommands:
   native run post-processes exactly like a Python one. Reads both the ``.spt``
   trace and the ``.h5`` a C build compiled with HDF5 writes directly. See
   ``scope_profiler.native_trace``.
+- ``scope-profiler scaling-model run_np*.h5`` - fits a model of each region's
+  time over the run size of a scaling series and predicts larger runs. See
+  ``scope_profiler.scaling_model``.
+- ``scope-profiler waits profiling_data.h5`` - splits each rank's MPI time
+  into waiting for a late partner and transfer, and names the late rank and
+  the region it was in. See ``scope_profiler.mpi_waits``.
+- ``scope-profiler what-if profiling_data.h5`` - replays the recorded ranks
+  and their MPI dependencies with each region made faster, and ranks the
+  regions by what the whole run would save. See ``scope_profiler.what_if``.
+- ``scope-profiler import-timers timer/ -o out.h5`` - reads the flat timer
+  reports another code prints (per-section totals and call counts, one file
+  per rank) into a profile that ``inspect``, ``diff`` and ``report`` take.
+  See ``scope_profiler.flat_timers``.
 - ``scope-profiler native-lines profile_rank00000.sps`` - prints the hottest
   source lines of each C region from a sampled run (``sp_start_sampling()``).
   See ``scope_profiler.native_samples``.
@@ -524,8 +537,10 @@ def _site(argv):
         description=(
             "Write the pages and chart data of a profiling catalogue, listed in "
             "a YAML manifest, into an Astro/Starlight project. Pages go to "
-            "<output>/src/content/docs/catalogue and chart data to "
-            "<output>/public/catalogue; both are replaced on every run."
+            "<output>/src/content/docs/<section> and chart data to "
+            "<output>/public/<section>; both are replaced on every run. The "
+            "components that draw the pages go to "
+            "<output>/src/components/scope-profiler."
         ),
     )
     parser.add_argument("manifest", help="YAML manifest listing the cases and runs")
@@ -539,6 +554,12 @@ def _site(argv):
         "--base",
         help="the site's base path, '/' plus the repository name on GitHub Pages "
         "(default: 'base' in the manifest)",
+    )
+    parser.add_argument(
+        "--section",
+        default="catalogue",
+        help="the part of the site the catalogue fills, e.g. 'profiling' for a "
+        "section of a code's documentation (default: catalogue)",
     )
     parser.add_argument(
         "--check",
@@ -569,6 +590,7 @@ def _site(argv):
             base=args.base,
             charts=not args.no_charts,
             clean=not args.no_clean,
+            section=args.section,
         )
     except SiteError as exc:
         parser.error(str(exc))
@@ -600,6 +622,27 @@ def _diff(argv):
     from scope_profiler.diff import main as diff_main
 
     return diff_main(argv)
+
+
+def _scaling_model(argv):
+    """Handle ``scope-profiler scaling-model``: fit per-region scaling models."""
+    from scope_profiler.scaling_model import main as scaling_model_main
+
+    return scaling_model_main(argv)
+
+
+def _waits(argv):
+    """Handle ``scope-profiler waits``: MPI waiting, transfer and blame."""
+    from scope_profiler.mpi_waits import main as waits_main
+
+    return waits_main(argv)
+
+
+def _what_if(argv):
+    """Handle ``scope-profiler what-if``: replay the run with a region sped up."""
+    from scope_profiler.what_if import main as what_if_main
+
+    return what_if_main(argv)
 
 
 def _tags(argv):
@@ -735,6 +778,88 @@ def _import_fortran(argv):
     return 0
 
 
+def _import_timers(argv):
+    """Handle ``scope-profiler import-timers``: flat timer reports -> HDF5."""
+    from scope_profiler.flat_timers import FlatTimerFormatError, convert_flat_timers
+
+    parser = argparse.ArgumentParser(
+        prog="scope-profiler import-timers",
+        description=(
+            "Convert the flat timer reports a code prints - lines "
+            "'Section `NAME` : SECONDS s. called N times ...', in blocks headed "
+            "'iteration = N', one file per rank named <stem>_<rank> - into a "
+            "scope-profiler HDF5 file. The blocks are summed. Flat timers keep "
+            "totals and call counts only: the profile has no timeline, and its "
+            "minimum and maximum call durations are the mean."
+        ),
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        help="timer files and/or directories holding files named <stem>_<rank>",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="profiling_data.h5",
+        help="HDF5 file to write (default: profiling_data.h5)",
+    )
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="name for the run in summaries, charts and exports",
+    )
+    parser.add_argument(
+        "--from-iteration",
+        type=int,
+        default=None,
+        metavar="N",
+        help="leave out the blocks of iterations before N, e.g. a warm-up",
+    )
+    parser.add_argument(
+        "--work",
+        nargs="+",
+        default=[],
+        metavar="SECTION=N",
+        help="the work one call of a section does on one rank (particles, "
+        "cells), for its time per unit of work in inspect and diff",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="do not print the summary table",
+    )
+    args = parser.parse_args(argv)
+
+    work = {}
+    for item in args.work:
+        section, _, amount = item.rpartition("=")
+        try:
+            work[section] = float(amount)
+        except ValueError:
+            parser.error(f"--work takes SECTION=N, got {item!r}")
+        if not section:
+            parser.error(f"--work takes SECTION=N, got {item!r}")
+    try:
+        path = convert_flat_timers(
+            args.inputs,
+            args.output,
+            label=args.label,
+            min_iteration=args.from_iteration,
+            work=work,
+        )
+    except FlatTimerFormatError as exc:
+        parser.error(str(exc))
+
+    if not args.quiet:
+        from scope_profiler.h5reader import read_h5
+
+        read_h5(path).print_summary()
+        print(f"\nwrote {path}")
+    return 0
+
+
 def _native_lines(argv):
     """Handle ``scope-profiler native-lines``: sampled addresses -> source lines."""
     from scope_profiler.native_samples import (
@@ -803,10 +928,14 @@ _COMMANDS = {
     "tui": _tui,
     "line-profile": _line_profile,
     "diff": _diff,
+    "scaling-model": _scaling_model,
+    "waits": _waits,
+    "what-if": _what_if,
     "check": _check,
     "tags": _tags,
     "benchmark": _benchmark,
     "import-native": _import_fortran,
+    "import-timers": _import_timers,
     "native-lines": _native_lines,
     "jobs": _jobs,
 }
@@ -890,6 +1019,24 @@ def main(argv=None):
         help="Fail on profiling regressions (see `scope-profiler check --help`)",
     )
     subparsers.add_parser(
+        "scaling-model",
+        add_help=False,
+        help="Fit how each region's time grows with the run size and predict "
+        "larger runs (see `scope-profiler scaling-model --help`)",
+    )
+    subparsers.add_parser(
+        "waits",
+        add_help=False,
+        help="Split MPI time into waiting and transfer and name the late rank "
+        "and region (see `scope-profiler waits --help`)",
+    )
+    subparsers.add_parser(
+        "what-if",
+        add_help=False,
+        help="Predict the run's saving when a region is made faster, by "
+        "replaying the ranks (see `scope-profiler what-if --help`)",
+    )
+    subparsers.add_parser(
         "tags",
         add_help=False,
         help="List the opt-in region tags of the installed packages "
@@ -905,6 +1052,12 @@ def main(argv=None):
         add_help=False,
         help="Merge C/Fortran API per-rank output into one HDF5 file "
         "(see `scope-profiler import-native --help`)",
+    )
+    subparsers.add_parser(
+        "import-timers",
+        add_help=False,
+        help="Convert a code's flat timer reports into one HDF5 file "
+        "(see `scope-profiler import-timers --help`)",
     )
     subparsers.add_parser(
         "native-lines",

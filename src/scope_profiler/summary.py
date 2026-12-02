@@ -88,6 +88,7 @@ SORT_KEYS = (
     "p95",
     "p99",
     "imbalance",
+    "per_work",
     "name",
 )
 
@@ -110,6 +111,8 @@ _COLUMNS = (
     ("p95", "p95 [s]"),
     ("p99", "p99 [s]"),
     ("imbalance", "imbalance [%]"),
+    ("work", "work"),
+    ("per_work", "time/work [s]"),
 )
 
 REGION_TABLE_COLUMN_NAMES = tuple(key for key, _ in _COLUMNS)
@@ -272,6 +275,32 @@ def _covered_duration(per_rank) -> float | None:
     return total if found else None
 
 
+def _work_columns(per_rank) -> dict:
+    """The ``work``, ``per_work`` and ``work_unit`` entries of a region row.
+
+    ``per_work`` is the time of the calls that reported work divided by that
+    work, so calls without a ``work`` value neither dilute nor inflate it.
+    """
+    from scope_profiler.region import combine_work_totals
+
+    totals = combine_work_totals(data.work_totals for data in per_rank.values())
+    if totals is None:
+        return {"work": None, "per_work": None, "work_unit": None}
+    work, seconds, unit = totals
+    return {
+        "work": work,
+        "per_work": seconds / work if work else None,
+        "work_unit": unit,
+    }
+
+
+def _format_work(work, unit) -> str:
+    """Total work with its unit, e.g. ``4e+06 particle-steps``."""
+    if work is None:
+        return "-"
+    return f"{work:.6g}" + (f" {unit}" if unit else "")
+
+
 def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
     """Collect the summary statistics shown for one region.
 
@@ -301,6 +330,7 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
     }
     durations = _region_durations(region, ranks)
     first, last = _first_last_durations(region, ranks)
+    work = _work_columns(per_rank)
     calls = sum(data.num_calls for data in per_rank.values())
     coverage = _covered_duration(per_rank)
     exclusive = None
@@ -347,6 +377,7 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
                 if ranks is None
                 else _rank_imbalance_pct(region, ranks)
             ),
+            **work,
         }
     return {
         "name": region.name,
@@ -370,6 +401,7 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
             if ranks is None
             else _rank_imbalance_pct(region, ranks)
         ),
+        **work,
     }
 
 
@@ -478,8 +510,16 @@ def region_rows(
             dtype=float,
         )
         gpu_durations = []
+        path_work = [0.0, 0.0, None, False]  # work, seconds, unit, found
         for rank, call in calls_for_path:
             data = results.get_region(call["name"]).regions[rank]
+            values = data.event_metadata[call["call_index"]]
+            work = values.get("work") if values else None
+            if isinstance(work, (int, float)) and not isinstance(work, bool):
+                path_work[0] += float(work)
+                path_work[1] += call["duration"]
+                path_work[2] = path_work[2] or values.get("work_unit")
+                path_work[3] = True
             if data.has_gpu_timing:
                 gpu_durations.append(
                     float(data.gpu_durations_ns[call["call_index"]]) / 1_000_000_000
@@ -545,6 +585,13 @@ def region_rows(
                 "depth": len(path) - 1,
                 "recursive": entry["recursive"],
                 "start": min(call["start"] for _, call in calls_for_path),
+                "work": path_work[0] if path_work[3] else None,
+                "per_work": (
+                    path_work[1] / path_work[0]
+                    if path_work[3] and path_work[0]
+                    else None
+                ),
+                "work_unit": path_work[2],
             },
         )
 
@@ -711,6 +758,8 @@ def format_region_table(rows, columns=None, percentage_mode: str = "coverage"):
         columns = ("region", "total")
     if automatic_columns and any(row.get("gpu_total") is not None for row in rows):
         columns = (*(columns or DEFAULT_REGION_TABLE_COLUMNS), "gpu_total", "gpu_avg")
+    if automatic_columns and any(row.get("work") is not None for row in rows):
+        columns = (*(columns or DEFAULT_REGION_TABLE_COLUMNS), "work", "per_work")
     selected_columns = normalize_region_table_columns(columns)
     inline_counts = not any(key == "calls" for key, _ in selected_columns)
 
@@ -757,6 +806,10 @@ def format_region_table(rows, columns=None, percentage_mode: str = "coverage"):
             "p95": _format_duration(row["p95"]),
             "p99": _format_duration(row["p99"]),
             "imbalance": "-" if row["imbalance"] is None else f"{row['imbalance']:.2f}",
+            "work": _format_work(row.get("work"), row.get("work_unit")),
+            "per_work": (
+                "-" if row.get("per_work") is None else f"{row['per_work']:.3e}"
+            ),
         }
         for row in rows
     ]

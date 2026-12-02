@@ -63,7 +63,10 @@ With `pip install "scope-profiler[mcp]"` and the server registered
 (`claude mcp add scope-profiler -- scope-profiler-mcp`, see the
 [MCP guide](https://max-models.github.io/scope-profiler/guide/mcp/)), the same loop runs as
 tool calls: `run_benchmark` and `compare_benchmarks` for steps 1, 3 and 4, `run_profile`,
-`inspect_profile` and `compare_profiles` for single profiles. They return structured JSON:
+`inspect_profile` and `compare_profiles` for single profiles, and `what_if` to choose the
+next target by the whole run's predicted saving rather than by the largest region (for an MPI
+run, `mpi_waits` says whether the time is load imbalance or communication). They return
+structured JSON:
 read `overall.faster`, `overall.speedup` and `decision` from them instead of subtracting numbers
 from two tables.
 

@@ -66,6 +66,7 @@ export default defineDocs({
 				'hdf5-and-python-api',
 				'opt-in-tags',
 				'inspect-and-diff',
+				'where-to-optimise',
 				'plot-cli',
 				'plotly-package',
 				'dashboard',

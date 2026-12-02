@@ -1,7 +1,8 @@
 """Format-version handling in native_trace.read_trace(), without a C compiler.
 
-The C and Fortran APIs write format version 2 (optional source file/line per
-region); legacy traces use version 1. Both must stay readable from
+The C and Fortran APIs write format version 3 (optional source file/line per
+region, and the work of each call); older traces use versions 1 and 2. All
+must stay readable from
 the same trace directory, and read_trace()'s return value must keep unpacking
 as ``(start_times, end_times)`` regardless of which version produced it. These
 tests build the bytes by hand instead of compiling and running a program, so
@@ -138,3 +139,60 @@ def test_mixed_v1_and_v2_traces_merge(tmp_path):
 
     assert results.num_ranks == 2
     assert results["shared"].num_calls == 2
+
+
+def _write_v3_trace(path, rank, regions):
+    """regions: name -> (starts, ends, work or None)."""
+    with open(path, "wb") as f:
+        f.write(MAGIC)
+        f.write(struct.pack("<i", 3))
+        f.write(struct.pack("<i", rank))
+        f.write(struct.pack("<q", len(regions)))
+        for name, (starts, ends, work) in regions.items():
+            encoded = name.encode("utf-8")
+            f.write(struct.pack("<i", len(encoded)))
+            f.write(encoded)
+            f.write(struct.pack("<i", 0))
+            f.write(struct.pack("<i", -1))
+            f.write(struct.pack("<q", len(starts)))
+            f.write(np.asarray(starts, dtype="<i8").tobytes())
+            f.write(np.asarray(ends, dtype="<i8").tobytes())
+            if work is None:
+                f.write(struct.pack("<i", 0))
+            else:
+                f.write(struct.pack("<i", 1))
+                f.write(np.asarray(work, dtype="<f8").tobytes())
+
+
+def test_version_3_trace_carries_work_into_the_profile(tmp_path):
+    path = tmp_path / "v3_rank00000.spt"
+    _write_v3_trace(
+        path,
+        rank=0,
+        regions={
+            "push": ([0, 100, 300], [50, 200, 400], [10.0, float("nan"), 30.0]),
+            "other": ([0], [5], None),
+        },
+    )
+
+    _, regions = read_trace(path)
+    assert regions["push"].event_metadata == [{"work": 10.0}, {}, {"work": 30.0}]
+    assert regions["other"].event_metadata is None
+
+    results = load_traces(path)
+    work, seconds, _ = results["push"].work_totals
+    assert work == 40.0
+    assert seconds == pytest.approx(150e-9)
+    assert results["other"].work_totals is None
+
+
+def test_import_native_keeps_the_work(tmp_path):
+    from scope_profiler import read_h5
+    from scope_profiler.native_trace import convert_traces
+
+    path = tmp_path / "v3_rank00000.spt"
+    _write_v3_trace(path, rank=0, regions={"push": ([0], [100], [4.0])})
+
+    output = convert_traces(path, tmp_path / "out.h5")
+
+    assert read_h5(output)["push"].work_totals == (4.0, 100e-9, None)

@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from scope_profiler.region import NS_PER_SECOND, Region
+from scope_profiler.region import NS_PER_SECOND, Region, combine_work_totals
 
 
 class MPIRegion:
@@ -229,6 +229,22 @@ class MPIRegion:
             Summed call count.
         """
         return sum(region.num_calls for region in self._regions.values())
+
+    @property
+    def work_totals(self) -> tuple[float, float, str | None] | None:
+        """Work reported over all ranks: ``(work, seconds, unit)``, or None.
+
+        See :attr:`~scope_profiler.region.Region.work_totals`.
+        """
+        return combine_work_totals(
+            region.work_totals for region in self._regions.values()
+        )
+
+    @property
+    def time_per_work(self) -> float | None:
+        """Seconds per unit of reported work over all ranks, or None."""
+        totals = self.work_totals
+        return totals[1] / totals[0] if totals and totals[0] else None
 
     def num_calls_per_rank(self) -> dict[int, int]:
         """

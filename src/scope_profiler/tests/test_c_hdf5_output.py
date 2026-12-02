@@ -520,3 +520,37 @@ def test_a_python_run_folds_in_an_hdf5_writing_c_library(tmp_path, reset_manager
         depths.setdefault(call["name"], set()).add(call["depth"])
     assert depths["python:step"] == {0}
     assert depths["c:inner"] == {1}
+
+
+WORK_PROGRAM = r"""
+#include "scope_profiler.h"
+
+int main(void)
+{
+    int push, step;
+
+    sp_init("run", 0);
+    push = sp_region("push");
+    sp_region("idle");
+    for (step = 0; step < 3; ++step) {
+        sp_begin(push);
+        if (step != 1) sp_work(0.5 + step);
+        sp_end(push);
+    }
+    return sp_finalize();
+}
+"""
+
+
+def test_hdf5_output_carries_the_work_of_each_call(tmp_path):
+    executable = build_with_hdf5(tmp_path, WORK_PROGRAM)
+    run(executable, tmp_path)
+
+    push = read_h5(tmp_path / "run_rank00000.h5")["push"]
+
+    assert push.regions[0].event_metadata == (
+        {"work": 0.5},
+        {},
+        {"work": 2.5},
+    )
+    assert push.work_totals[0] == 3.0

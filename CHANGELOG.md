@@ -1,6 +1,87 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-12-01
+### Added
+
+- Reports and catalogue pages show the new analyses: an **MPI waits and what-if** section on a
+  multi-rank MPI run (waiting against transfer, who the others waited for, what speeding up
+  each region saves), a **Scaling model** section on a comparison of three or more run sizes,
+  and a **Time per unit of work** chart when regions report work. `plot durations --metrics
+  per_work` draws the same chart.
+- Guide "Where to optimise": time per unit of work, scaling models, MPI waits and what-if,
+  each on a small run.
+- Time per unit of work from native code: `sp_work(amount)` in C (`sp::work` in C++,
+  `sp_profiler_work` for an explicit context) and `sp_work(id, amount)` in Fortran report the
+  work of the open call. Trace format version 3 carries it (8 bytes per call, only for the
+  regions that report it; versions 1 and 2 stay readable), the C HDF5 output stores it as
+  per-call metadata, and `import-native` and `finalize(native_traces=...)` keep it.
+  `import-timers --work SECTION=N` gives a code's flat timers the work per call, stored in a
+  new optional `aggregate_work` column of the aggregate layout.
+- MCP tools `what_if`, `mpi_waits` and `scaling_model`, thin wrappers over the analyses of the
+  same names, so an agent picks its next target by the whole run's predicted saving.
+- `scope-profiler what-if` (`scope_profiler.what_if`) predicts how much the whole run saves
+  when a region is made faster (or removed), by replaying every rank's recorded timeline with
+  its MPI dependencies (collectives, roots, late senders); next to the naive estimate, it
+  shows when the others set the pace and a speed-up saves nothing. `(MPI transfer)` tries a
+  faster network.
+- `scope-profiler waits` (`scope_profiler.mpi_waits`) splits each rank's MPI time into
+  waiting for a late partner and transfer, and charges the waiting to the rank that arrived
+  last and the innermost region it was in: collectives are matched across ranks by
+  communicator and order, blocking receives and the waits of `irecv`s with their sends (late
+  sender), and the clocks of different nodes are aligned on the exits of barriers and
+  allreduces.
+- `scope-profiler scaling-model` (`scope_profiler.scaling_model`) fits each region's time over
+  the run size of a scaling series with one Extra-P-style term, `c0 + c1 * p^i * log2(p)^j`,
+  chosen by leave-one-out prediction error, and reports the predicted time at larger runs,
+  Amdahl's serial fraction, the run size at which another region takes over as the most
+  expensive, and the one at which the whole run's parallel efficiency falls below 50 %.
+- Time per unit of work: `sp.work(amount, unit)` (per-call `work` and `work_unit` metadata)
+  gives a region a total work and a time per unit of it, shown as the `work` and
+  `time/work [s]` columns of `inspect` and the summary, sortable with `--sort per_work`,
+  compared with `diff --metric per_work`, and available as `MPIRegion.work_totals` and
+  `time_per_work`; runs of different sizes and different codes compare per particle-step or
+  cell-update rather than per call.
+- `scope-profiler import-timers` (`scope_profiler.flat_timers`) reads the flat timer reports
+  a code prints - per-section totals and call counts, one file per rank, in blocks per
+  iteration - into an aggregate HDF5 profile, so `inspect`, `diff`, `check`, `report` and the
+  scaling charts compare that code's runs; `--from-iteration` leaves out a warm-up.
+- `plot speedup --loglog` (and `loglog=True` in `plot_speedup`) draws the speedup on base-2
+  log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and runs over
+  a wide range of resources stay readable; `export plot-data --loglog` records it in the JSON,
+  and the HTML report's speedup chart has a "log-log" button that switches to it.
+- Catalogues (`scope-profiler site`): runs named by their parallelism and variant when their
+  file names say nothing or repeat (`np4`, `np4 x 2 threads`, `np4 · cupy`), scaling charts per
+  variant, executions on different machines kept apart (a line per run and machine over time,
+  comparisons within one machine), runs that got slower or faster than in the previous
+  execution on the same machine flagged (`regression`, 0.1 by default), and failed runs of a
+  profiling job listed with their job state.
+- Profiling jobs: a `prepare` command run once before the first launch (e.g. a build), recorded
+  in the case metadata; placeholders (`{run_dir}`, `{ntasks}`, ...) in `env`, `setup` and
+  `#SBATCH` values; `redact=True` (and stores marked `public`) replaces host names and private
+  paths in the packaged metadata; `after_push` commands of a store (e.g. to rebuild the docs
+  that show the results); runs that left no output listed as failed in `case_metadata.json`
+  with their state and the end of their output.
+- `scope-profiler jobs check DIR` checks a results repository (metadata, missing runs,
+  profiles that do not open, file sizes) and `scope-profiler jobs prune DIR --keep N` removes
+  all but the newest executions of every case.
+
+- `scope-profiler site --section NAME` writes a catalogue into a section of any
+  Astro/Starlight site (`src/content/docs/NAME`, `public/NAME`), such as a "Profiling"
+  section of a code's documentation, instead of only into `catalogue/` of a site of its own.
+- A results repository shared by several codes: `path` of the `[store]` table
+  (`GitResultsStore(path=...)`, `jobs upload --path`) puts the uploaded case folders into a
+  directory such as `mycode/{label}`.
+- `scope-profiler site` reads the case folders that `scope-profiler jobs` uploads as executions
+  of a case (`executions: {path: "<label>/{execution}/run*/profiling_data.h5"}`), with the date,
+  commit, branch and cluster from `case_metadata.json` and each run named by its ranks.
+
+### Changed
+
+- The Astro components that draw the catalogue pages ship with scope-profiler and
+  `scope-profiler site` copies them into `src/components/scope-profiler/` of the site, so the
+  pages and their components always match; a site no longer keeps its own copy in
+  `src/components/report/`. It prints a note when the site's `package.json` lacks the npm
+  packages the components import.
 
 ## 0.8.0 - 2026-11-16
 
