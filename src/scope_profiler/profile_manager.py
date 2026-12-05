@@ -26,6 +26,7 @@ import numpy as np
 from scope_profiler.call_stack import (
     NestingError,
     build_call_arrays,
+    exclusive_totals_ns,
     regions_from_snapshot,
 )
 from scope_profiler.profile_config import (
@@ -2585,6 +2586,15 @@ class ProfileManager:
         cheap enough to call every few time steps. Calls that are still open
         are left out.
 
+        ``"exclusive"`` is the time of a region's calls less that of the
+        regions called inside them (its own time): the exclusive times of all
+        regions add up to the time spent in profiled regions, so they stack
+        into a breakdown of it. With ``aggregation_mode`` it is kept as the
+        calls end, at a constant cost per read; otherwise it is reconstructed
+        from the buffered calls of the run so far, at a cost that grows with
+        them, and None where the calls do not nest (threads profiled without
+        ``track_threads``).
+
         Parameters
         ----------
         regions : str or iterable of str, optional
@@ -2594,8 +2604,9 @@ class ProfileManager:
         Returns
         -------
         dict
-            Region name -> ``{"num_calls", "total", "mean", "min", "max"}``,
-            durations in seconds, in the order the regions were defined.
+            Region name -> ``{"num_calls", "total", "mean", "min", "max",
+            "exclusive"}``, durations in seconds, in the order the regions
+            were defined.
         """
         if isinstance(regions, str):
             regions = (regions,)
@@ -2621,9 +2632,19 @@ class ProfileManager:
                         "mean": aggregate["total"] / count / 1e9,
                         "min": aggregate["minimum"] / 1e9,
                         "max": aggregate["maximum"] / 1e9,
+                        "exclusive": aggregate["exclusive"] / 1e9,
                     }
             return timings
-        for name, arrays in cls._snapshot_regions().items():
+        snapshot = cls._snapshot_regions()
+        recorded = {name: arrays for name, arrays in snapshot.items() if len(arrays[0])}
+        # the nesting is of every region, wanted or not: a region left out
+        # still takes its time out of its parent's. Calls that do not nest
+        # (threads profiled without track_threads) have no exclusive time
+        try:
+            exclusive = exclusive_totals_ns(recorded) if recorded else {}
+        except NestingError:
+            exclusive = None
+        for name, arrays in snapshot.items():
             if not wanted(name):
                 continue
             durations = (
@@ -2637,6 +2658,7 @@ class ProfileManager:
                     "mean": float(durations.mean()),
                     "min": float(durations.min()),
                     "max": float(durations.max()),
+                    "exclusive": None if exclusive is None else exclusive[name] / 1e9,
                 }
         return timings
 

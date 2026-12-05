@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+### Added
+
+- `current_timings` also returns each region's `exclusive` time (its own, without the regions
+  called inside it), so a live view can stack the regions into a breakdown of each step. In
+  `aggregation_mode` it comes from the running aggregates at a constant cost per read;
+  otherwise it is rebuilt from the buffered calls, and is None where they do not nest.
+
 ## 0.9.0 - 2026-12-01
 ### Added
 

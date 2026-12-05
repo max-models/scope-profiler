@@ -51,9 +51,13 @@ for i in range(num_steps):
 default); `sort` is a column (`"total"`, `"mean"`, `"min"`, `"max"`,
 `"num_calls"`), `"name"`, or `None` for definition order. To format the
 output yourself, `sp.current_timings(regions)` returns the same numbers as a
-dict mapping each region to `num_calls`, `total`, `mean`, `min` and `max` (in
-seconds). Both read this rank's buffers only and leave out calls that are
-still open.
+dict mapping each region to `num_calls`, `total`, `mean`, `min`, `max` and
+`exclusive` (in seconds). Both read this rank's buffers only and leave out
+calls that are still open. `exclusive` is a region's own time, without the
+regions called inside it: the exclusive times add up to the time in profiled
+regions, so a live view can stack them into a breakdown of each step. With
+`aggregation_mode=True` it is kept as the calls end and a read costs the same
+however long the run; otherwise it is rebuilt from the calls buffered so far.
 
 ### Library instrumentation that is off by default
 
