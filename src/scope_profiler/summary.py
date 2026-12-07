@@ -346,10 +346,16 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
             # Legacy profiles may contain overlapping events, for which an
             # exclusive call tree cannot be reconstructed.
             exclusive = float(sum(data.total_duration for data in per_rank.values()))
-    if not durations.size and calls:
+    sampled = any(
+        data.stored_summary is not None and len(data.durations_ns) != data.num_calls
+        for data in per_rank.values()
+    )
+    if (not durations.size or sampled) and calls:
         # Aggregate-only regions intentionally have no per-call duration
-        # array. Their scalar statistics are still sufficient for the summary
-        # table (except distribution statistics such as percentiles).
+        # array, and sampled native regions keep only some of their calls as
+        # events. Their stored statistics cover every call and are sufficient
+        # for the summary table (except distribution statistics such as
+        # percentiles).
         totals = [data.total_duration for data in per_rank.values()]
         minimums = [data.min_duration for data in per_rank.values() if data.num_calls]
         maximums = [data.max_duration for data in per_rank.values() if data.num_calls]

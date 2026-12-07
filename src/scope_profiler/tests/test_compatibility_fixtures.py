@@ -13,7 +13,7 @@ import h5py
 import pytest
 
 from scope_profiler import read_h5, read_json
-from scope_profiler.native_trace import read_trace
+from scope_profiler.native_trace import read_trace, read_trace_with_metadata
 
 FIXTURES = Path(__file__).with_name("fixtures") / "compatibility"
 STARTS = [10, 20, 40]
@@ -61,7 +61,7 @@ def test_supported_json_profile_remains_readable():
     assert region.tags == ("golden",)
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_supported_native_traces_remain_readable(version, tmp_path):
     path = _decode_fixture(
         f"native-v{version}.spt.b64",
@@ -73,9 +73,33 @@ def test_supported_native_traces_remain_readable(version, tmp_path):
     assert rank == 0
     assert region.start_times.tolist() == STARTS
     assert region.end_times.tolist() == ENDS
-    if version == 2:
+    if version >= 2:
         assert region.source_file == "solver.c"
         assert region.source_lineno == 7
     else:
         assert region.source_file is None
         assert region.source_lineno is None
+
+
+def test_native_v3_trace_carries_the_work_of_each_call(tmp_path):
+    path = _decode_fixture("native-v3.spt.b64", tmp_path / "native-v3.spt")
+
+    _, regions = read_trace(path)
+    assert regions["solve"].event_metadata == [{"work": 2.0}, {}, {"work": 4.0}]
+
+
+def test_native_v4_trace_carries_tag_statistics_and_overhead(tmp_path):
+    """Version 4: five calls, of which sampling kept three as events."""
+    path = _decode_fixture("native-v4.spt.b64", tmp_path / "native-v4.spt")
+
+    _, regions, metadata = read_trace_with_metadata(path)
+    region = regions["solve"]
+    assert metadata == {"profiler_overhead_ns": 25.5}
+    assert region.tag == "golden"
+    assert region.stats["count"] == 5
+    assert region.stats["total"] == 50
+    assert region.sampled
+    loaded = region.to_region()
+    assert loaded.num_calls == 5
+    assert loaded.total_duration == pytest.approx(50e-9)
+    assert loaded.tags == ("golden",)

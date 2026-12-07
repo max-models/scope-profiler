@@ -70,8 +70,11 @@ extern "C" {
 
 /* Trace format version written for this profiler; keep in step with
  * native_trace.py. Version 2 added per-region source location, version 3 the
- * work of each call (sp_work()); readers accept every earlier version. */
-#define SP_FORMAT_VERSION 3
+ * work of each call (sp_work()), version 4 per-region tags and exact call
+ * statistics (so a region can keep fewer timeline events than it had calls,
+ * see sp_profiler_set_region_sampling()) and the measured cost of one
+ * begin/end pair. Readers accept every earlier version. */
+#define SP_FORMAT_VERSION 4
 
 /* Returned by sp_region()/sp_region_at() when profiling is not running.
  * sp_begin/sp_end ignore it, so unprofiled builds need no conditionals at the
@@ -152,7 +155,7 @@ sp_output_format sp_default_output_format(void);
  * sp_profiler_output_path() reflects the new one afterwards.
  *
  * Returns SP_OK, SP_ERR_INACTIVE for a NULL or finalized profiler, or
- * SP_ERR_UNSUPPORTED when SP_OUTPUT_HDF5 is asked of a build without HDF5 --
+ * SP_ERR_UNSUPPORTED when SP_OUTPUT_HDF5 is asked of a build without HDF5 -
  * in which case the profiler keeps the format it had, so a program that
  * always asks for HDF5 still produces a trace on a build without it. */
 int sp_profiler_set_output_format(sp_profiler *profiler, sp_output_format format);
@@ -295,6 +298,106 @@ const char *sp_profiler_output_path(const sp_profiler *profiler);
 sp_status sp_profiler_last_error(const sp_profiler *profiler);
 
 /* ---------------------------------------------------------------------- */
+/* Turning regions off: tags, single regions, pauses, sampling.            */
+/* ---------------------------------------------------------------------- */
+
+/* Like sp_profiler_region_at(), but the region also carries `tag`, which
+ * makes it opt-in: it records nothing until the tag is enabled with
+ * sp_profiler_enable_tag(), or through the SCOPE_PROFILER_ENABLE_TAGS
+ * environment variable (a comma-separated list read by sp_create(); "*"
+ * enables every tag) - the same variable the Python API reads for its
+ * library regions. A region without a tag is always on.
+ *
+ * A disabled region costs a few nanoseconds per begin/end pair and reads no
+ * clock. tag may be NULL (an ordinary region). The first tag a name is
+ * registered with sticks, as for the source location: a later registration
+ * with a different tag keeps the first one, and one without a tag never
+ * removes it. */
+int sp_profiler_region_tagged(
+    sp_profiler *profiler,
+    const char *name,
+    const char *tag,
+    const char *source_file,
+    int source_line);
+
+/* sp_profiler_region_tagged() with the call site filled in. */
+#define SP_PROFILER_REGION_TAGGED(profiler, name, tag) \
+    sp_profiler_region_tagged((profiler), (name), (tag), __FILE__, __LINE__)
+
+/* Enable or disable every region carrying `tag`. "*" stands for every tag:
+ * enabling it turns on all tagged regions, disabling it forgets every tag
+ * enabled so far. A tag disabled after "*" was enabled stays off, until it is
+ * enabled again. Regions given an explicit state with
+ * sp_profiler_set_region_enabled() keep it. Returns SP_OK, or
+ * SP_ERR_INACTIVE for a NULL profiler or tag (SP_ERR_NO_MEMORY if the tag
+ * could not be stored). */
+int sp_profiler_enable_tag(sp_profiler *profiler, const char *tag);
+int sp_profiler_disable_tag(sp_profiler *profiler, const char *tag);
+
+/* Whether regions carrying `tag` are enabled on this profiler. */
+int sp_profiler_tag_enabled(const sp_profiler *profiler, const char *tag);
+
+/* The tag a region was registered with, or NULL if it has none or region is
+ * out of range. */
+const char *sp_profiler_region_tag(const sp_profiler *profiler, int region);
+
+/* Turn one region on (1) or off (0), overriding its tag; -1 returns it to
+ * following its tag. Calls already open finish normally. Returns SP_OK, or
+ * SP_ERR_INACTIVE for a NULL profiler or an invalid region. */
+int sp_profiler_set_region_enabled(sp_profiler *profiler, int region, int enabled);
+
+/* Whether a region currently records (its own state, ignoring pauses). */
+int sp_profiler_region_enabled(const sp_profiler *profiler, int region);
+
+/* Stop recording every region until the matching sp_profiler_resume(), for
+ * the dynamic extent of a hot loop - including regions inside library code
+ * it calls, which need no change. Pauses nest: recording resumes when every
+ * pause has been resumed. Calls opened before the pause finish and are
+ * timed normally; calls opened during it record nothing, even if they end
+ * after it. */
+void sp_profiler_pause(sp_profiler *profiler);
+void sp_profiler_resume(sp_profiler *profiler);
+
+/* Whether the profiler is inside at least one sp_profiler_pause(). */
+int sp_profiler_is_paused(const sp_profiler *profiler);
+
+/* How many of a region's calls keep their start/end timestamps in the
+ * timeline: every one (keep_every = 1, the default), the first and then one
+ * in every keep_every calls (> 1), or none (0: statistics only). Every call
+ * is still timed and counted, so the region's count, total, minimum,
+ * maximum, mean and spread stay exact; only the per-call events, and with
+ * them the memory (16 bytes per kept call), are thinned out.
+ *
+ * For hot loops whose regions would otherwise fill memory. Readers report
+ * such a region with its exact statistics; the timeline and the call graph
+ * see only the kept calls, so the time of the other calls stays in the
+ * enclosing region's exclusive time. Returns SP_OK, or SP_ERR_INACTIVE for a
+ * NULL profiler, an invalid region or a negative keep_every. */
+int sp_profiler_set_region_sampling(sp_profiler *profiler, int region, int64_t keep_every);
+
+/* A number identifying this profiler instance, unique within the process and
+ * never reused (0 for NULL). Lets a cache of region handles tell that the
+ * profiler it resolved them on has been replaced, e.g. by a second
+ * sp_init(), even if the new one landed at the same address. */
+uint64_t sp_profiler_id(const sp_profiler *profiler);
+
+/* What one sp_profiler_begin()/sp_profiler_end() pair costs on this machine,
+ * in nanoseconds, measured once per process (a negative value if it could
+ * not be). Written into the output, where `scope-profiler inspect` uses it
+ * to flag regions whose calls are too short, or too many, to time
+ * accurately. */
+double sp_call_overhead_ns(void);
+
+/* Whether region timestamps come from the CPU's cycle counter (1) or from
+ * the OS clock (0). The cycle counter (x86-64 invariant TSC, AArch64
+ * CNTVCT) is read in a few nanoseconds instead of the ~20 ns clock_gettime()
+ * takes, and is converted to the OS clock's nanoseconds on output, so the
+ * timeline stays the one Python shares. Off when the CPU does not guarantee
+ * a constant rate, when compiled with SP_NO_TSC, or when the environment
+ * sets SCOPE_PROFILER_NATIVE_CLOCK=os. */
+int sp_uses_cycle_counter(void);
+
+/* ---------------------------------------------------------------------- */
 /* Global convenience API: a hidden default sp_profiler, one per process.  */
 /* ---------------------------------------------------------------------- */
 
@@ -324,6 +427,24 @@ void sp_end(int region);
 
 /* sp_profiler_work() against the default context. */
 int sp_work(double amount);
+
+/* sp_profiler_region_tagged() against the default context. */
+int sp_region_tagged(
+    const char *name,
+    const char *tag,
+    const char *source_file,
+    int source_line);
+
+/* sp_region_tagged(name, tag, ...) with the call site filled in. */
+#define SP_REGION_TAGGED(name, tag) sp_region_tagged((name), (tag), __FILE__, __LINE__)
+
+/* The tag, region, pause and sampling switches against the default context. */
+int sp_enable_tag(const char *tag);
+int sp_disable_tag(const char *tag);
+int sp_set_region_enabled(int region, int enabled);
+int sp_set_region_sampling(int region, int64_t keep_every);
+void sp_pause(void);
+void sp_resume(void);
 
 /* Number of times a region was entered. Readable after sp_finalize(). */
 int64_t sp_num_calls(int region);

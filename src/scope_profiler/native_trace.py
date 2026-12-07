@@ -23,31 +23,43 @@ input mix freely in one import.
 Trace layout, little- or big-endian, as written by ``sp_finalize``::
 
     char[8]   "SCOPEPRF"
-    int32     format version (1, 2 or 3)
+    int32     format version (1 to 4)
     int32     rank
     int64     number of regions
+    - version 4 only -
+    float64   cost of one begin/end pair, ns (negative if unknown)
+    - end version 4 only -
     per region:
         int32     length of the name in bytes
         char[]    name
-        - version 2 only --
+        - version 2 and later -
         int32     length of the source file path in bytes (0 if unknown)
         char[]    source file path
         int32     source line (-1 if unknown)
-        - end version 2 only --
-        int64     number of calls
+        - version 4 only -
+        int32     length of the tag in bytes (0 if none)
+        char[]    tag
+        int64[8]  completed calls, total, minimum, maximum, first, last
+                  (durations, ns), earliest start, latest end (ns)
+        float64[2] mean duration and sum of squared deviations
+        - end version 4 only -
+        int64     number of events (fewer than the calls when sampled)
         int64[]   start timestamps, nanoseconds
         int64[]   end timestamps, nanoseconds
-        - version 3 only --
+        - version 3 and later -
         int32     1 if the calls reported work (sp_work), else 0
         float64[] work of each call, NaN for a call that reported none
                   (only when the flag is 1)
-        - end version 3 only --
+        - end version 3 and later -
 
 Version 1 is what the Fortran API writes, and what older C releases wrote: no
-per-region source location. Version 2 is the current C API, which can attach
-one via ``sp_region_at()``. Version 3 (the current C and Fortran APIs) adds the
-work each call reported, which becomes the ``work`` metadata of the call (time
-per unit of work in ``inspect`` and ``diff``). Every version is readable, per
+per-region source location. Version 2 added one via ``sp_region_at()``.
+Version 3 (the current Fortran API) adds the work each call reported, which
+becomes the ``work`` metadata of the call (time per unit of work in
+``inspect`` and ``diff``). Version 4 (the current C API) adds a tag and the
+exact call statistics of each region, so a region that kept only some of its
+calls as events (``sp_profiler_set_region_sampling()``) still reports every
+call, and the profiler's own cost per call. Every version is readable, per
 file, so a mixed C/Fortran run merges normally.
 
 The timestamps come from the same clock as :func:`time.perf_counter_ns`, so
@@ -114,13 +126,14 @@ def c_include_dir() -> Path:
 MAGIC = b"SCOPEPRF"
 """First eight bytes of every trace file."""
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 """Newest layout this module writes metadata for; ``sp_finalize`` writes the
 same number. Version 1 (older releases) has no per-region source location;
-version 2 adds one; version 3 adds the work of each call. All are readable -
+version 2 adds one; version 3 adds the work of each call; version 4 adds tags,
+exact call statistics and the profiler's own cost per call. All are readable -
 see :func:`read_trace`."""
 
-KNOWN_FORMAT_VERSIONS = (1, 2, 3)
+KNOWN_FORMAT_VERSIONS = (1, 2, 3, 4)
 """Trace format versions this reader accepts."""
 
 TRACE_SUFFIX = ".spt"
@@ -147,12 +160,25 @@ class TraceFormatError(ValueError):
 
 class _RegionTrace:
     """Unpacks as ``(start_times, end_times)``, with the region's source
-    location (if any) attached as extra attributes - so existing
-    ``starts, ends = regions[name]`` call sites keep working unchanged
-    whether or not the trace carried source information.
+    location, tag, statistics and per-call work (if any) attached as extra
+    attributes - so ``starts, ends = regions[name]`` call sites work whether
+    or not the trace carried them.
+
+    ``stats`` holds a version-4 region's exact statistics (``count``,
+    ``total``, ``minimum``, ``maximum``, ``first``, ``last``,
+    ``start_minimum``, ``end_maximum``, ``mean``, ``m2``; nanoseconds), or
+    None for older traces.
     """
 
-    __slots__ = ("end_times", "source_file", "source_lineno", "start_times", "work")
+    __slots__ = (
+        "end_times",
+        "source_file",
+        "source_lineno",
+        "start_times",
+        "stats",
+        "tag",
+        "work",
+    )
 
     def __init__(
         self,
@@ -160,13 +186,49 @@ class _RegionTrace:
         end_times: np.ndarray,
         source_file: str | None = None,
         source_lineno: int | None = None,
+        tag: str | None = None,
+        stats: dict | None = None,
         work: np.ndarray | None = None,
     ):
         self.start_times = start_times
         self.end_times = end_times
         self.source_file = source_file
         self.source_lineno = source_lineno
+        self.tag = tag
+        self.stats = stats
         self.work = work
+
+    @property
+    def sampled(self) -> bool:
+        """Whether the region kept fewer events than it had calls."""
+        return self.stats is not None and self.stats["count"] != len(self.start_times)
+
+    def to_region(self):
+        """Return the :class:`~scope_profiler.region.Region` this trace holds.
+
+        A sampled region carries its exact statistics as its stored summary,
+        so its call count, total, minimum and maximum cover every call while
+        the events (and the call graph built from them) hold the kept ones.
+
+        Returns
+        -------
+        Region
+            The region.
+        """
+        from scope_profiler.region import Region
+
+        aggregate = None
+        if self.sampled:
+            aggregate = {**self.stats, "exclusive": self.stats["total"]}
+        return Region(
+            self.start_times,
+            self.end_times,
+            source_file=self.source_file,
+            source_lineno=self.source_lineno,
+            tags=(self.tag,) if self.tag else (),
+            aggregate=aggregate,
+            event_metadata=self.event_metadata,
+        )
 
     @property
     def event_metadata(self) -> list[dict] | None:
@@ -205,8 +267,8 @@ def _byte_order(buffer: bytes, path) -> tuple[str, int]:
     )
 
 
-def read_trace(path) -> tuple:
-    """Read one rank's trace file.
+def read_trace_with_metadata(path) -> tuple:
+    """Read one rank's trace file, with the run-wide values it stores.
 
     Parameters
     ----------
@@ -216,12 +278,9 @@ def read_trace(path) -> tuple:
     Returns
     -------
     tuple
-        ``(rank, regions)``, where ``regions`` maps a region name to
-        ``(start_times, end_times)`` int64 arrays in nanoseconds - exactly the
-        shape :class:`~scope_profiler.profile_manager.RankPayload` carries.
-        Each value also carries ``.source_file`` / ``.source_lineno``
-        attributes (both None on a version-1 trace, or a region registered
-        without ``sp_region_at()``), without changing how it unpacks.
+        ``(rank, regions, metadata)``: as :func:`read_trace`, plus a dict that
+        holds ``profiler_overhead_ns`` (the measured cost of one begin/end
+        pair) when the trace recorded it.
 
     Raises
     ------
@@ -243,12 +302,21 @@ def read_trace(path) -> tuple:
     order, version = _byte_order(buffer, path)
     i4 = np.dtype(f"{order}i4")
     i8 = np.dtype(f"{order}i8")
-    f8 = np.dtype(f"{order}f8")
 
     rank = int(np.frombuffer(buffer, dtype=i4, count=1, offset=12)[0])
     offset = 16
+    f8 = np.dtype(f"{order}f8")
     (num_regions,) = np.frombuffer(buffer, dtype=i8, count=1, offset=offset)
     offset += 8
+    metadata = {}
+    if version >= 4:
+        try:
+            (overhead,) = np.frombuffer(buffer, dtype=f8, count=1, offset=offset)
+        except ValueError as exc:
+            raise TraceFormatError(f"{path}: truncated trace file ({exc})") from exc
+        offset += 8
+        if float(overhead) >= 0:
+            metadata["profiler_overhead_ns"] = float(overhead)
 
     regions = {}
     for _ in range(int(num_regions)):
@@ -272,6 +340,35 @@ def read_trace(path) -> tuple:
                 offset += 4
                 if int(source_line) >= 0:
                     source_lineno = int(source_line)
+            tag = None
+            stats = None
+            if version >= 4:
+                (tag_len,) = np.frombuffer(buffer, dtype=i4, count=1, offset=offset)
+                offset += 4
+                if int(tag_len):
+                    tag = buffer[offset : offset + int(tag_len)].decode("utf-8")
+                offset += int(tag_len)
+                fields = np.frombuffer(buffer, dtype=i8, count=8, offset=offset)
+                offset += 64
+                moments = np.frombuffer(buffer, dtype=f8, count=2, offset=offset)
+                offset += 16
+                stats = dict(
+                    zip(
+                        (
+                            "count",
+                            "total",
+                            "minimum",
+                            "maximum",
+                            "first",
+                            "last",
+                            "start_minimum",
+                            "end_maximum",
+                        ),
+                        (int(value) for value in fields),
+                    ),
+                )
+                stats["mean"] = float(moments[0])
+                stats["m2"] = float(moments[1])
 
             (num_calls,) = np.frombuffer(buffer, dtype=i8, count=1, offset=offset)
             offset += 8
@@ -297,6 +394,8 @@ def read_trace(path) -> tuple:
             np.ascontiguousarray(ends, dtype=np.int64),
             source_file=source_file,
             source_lineno=source_lineno,
+            tag=tag,
+            stats=stats,
             work=None if work is None else np.array(work, dtype=np.float64),
         )
 
@@ -304,6 +403,37 @@ def read_trace(path) -> tuple:
         raise TraceFormatError(
             f"{path}: {len(buffer) - offset} trailing byte(s) after the last region",
         )
+    return rank, regions, metadata
+
+
+def read_trace(path) -> tuple:
+    """Read one rank's trace file.
+
+    See :func:`read_trace_with_metadata` for the run-wide values a version-3
+    trace also stores.
+
+    Parameters
+    ----------
+    path : str or Path
+        A ``.spt`` file written by ``sp_finalize()``.
+
+    Returns
+    -------
+    tuple
+        ``(rank, regions)``, where ``regions`` maps a region name to
+        ``(start_times, end_times)`` int64 arrays in nanoseconds - exactly the
+        shape :class:`~scope_profiler.profile_manager.RankPayload` carries.
+        Each value also carries ``.source_file`` / ``.source_lineno``
+        attributes (both None on a version-1 trace, or a region registered
+        without ``sp_region_at()``), without changing how it unpacks.
+
+    Raises
+    ------
+    TraceFormatError
+        If the file is not a trace, is truncated, or was written by a newer
+        format version.
+    """
+    rank, regions, _ = read_trace_with_metadata(path)
     return rank, regions
 
 
@@ -400,26 +530,20 @@ def read_native_ranks(path) -> tuple:
     tuple
         ``(ranks, metadata)``, where ``ranks`` maps a rank to its
         ``{region name: Region}``. A ``.spt`` trace contributes exactly one
-        rank and no metadata; an ``.h5`` file contributes every rank it holds
-        (one, as ``sp_finalize()`` writes it) and the metadata it stores.
+        rank and the few values it stores (see
+        :func:`read_trace_with_metadata`); an ``.h5`` file contributes every
+        rank it holds (one, as ``sp_finalize()`` writes it) and the metadata
+        it stores.
     """
-    from scope_profiler.region import Region
-
     if Path(path).suffix == HDF5_SUFFIX:
         return read_native_h5(path)
 
-    rank, regions = read_trace(path)
+    rank, regions, metadata = read_trace_with_metadata(path)
     return {
         rank: {
-            name: Region(
-                *region_trace,
-                source_file=region_trace.source_file,
-                source_lineno=region_trace.source_lineno,
-                event_metadata=region_trace.event_metadata,
-            )
-            for name, region_trace in regions.items()
+            name: region_trace.to_region() for name, region_trace in regions.items()
         },
-    }, {}
+    }, metadata
 
 
 def load_traces(inputs, label: str | None = None):
@@ -526,6 +650,8 @@ def write_results(results, output_path):
     # Regroup by rank: the writer emits one group per rank, as finalize() does.
     by_rank: dict = {}
     sources_by_rank: dict = {}
+    tags_by_rank: dict = {}
+    call_stats_by_rank: dict = {}
     metadata_by_rank: dict = {}
     for region in results.get_regions():
         for rank, data in region.regions.items():
@@ -533,6 +659,14 @@ def write_results(results, output_path):
                 data.start_times_ns,
                 data.end_times_ns,
             )
+            if data.tags:
+                tags_by_rank.setdefault(rank, {})[region.name] = tuple(data.tags)
+            if data.stored_summary is not None:
+                # A sampled region: its events are a subset of its calls, and
+                # the stored statistics are the exact ones for every call.
+                call_stats_by_rank.setdefault(rank, {})[region.name] = dict(
+                    data.stored_summary,
+                )
             if any(data.event_metadata):
                 # The work sp_work() reported, and any other per-call
                 # metadata a merged Python profile carries.
@@ -559,6 +693,8 @@ def write_results(results, output_path):
                     likwid=likwid.get(rank, {}),
                     likwid_environment={},
                     sources=sources_by_rank.get(rank),
+                    tags=tags_by_rank.get(rank),
+                    call_stats=call_stats_by_rank.get(rank),
                     event_metadata=metadata_by_rank.get(rank),
                 ),
             )

@@ -154,8 +154,8 @@ class Region:
 
     def _set_exclusive_durations(self, durations: np.ndarray) -> None:
         """Set exclusive durations after nesting has been reconstructed."""
-        if len(durations) != self.num_calls:
-            raise ValueError("exclusive durations must match the call count")
+        if len(durations) != len(self._durations):
+            raise ValueError("exclusive durations must match the event count")
         self._exclusive_resolver = None
         self._exclusive_durations = np.asarray(durations, dtype=self._durations.dtype)
 

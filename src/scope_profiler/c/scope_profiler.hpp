@@ -64,7 +64,7 @@ public:
         : scope_(sp_profiler_scope_begin(profiler, region))
 #if defined(SP_USE_LIKWID) && !defined(SP_DISABLE_PROFILING)
           , counter_name_(sp_profiler_region_name(profiler, region)),
-          counter_active_(counter_name_ != 0)
+          counter_active_(counter_name_ != 0 && scope_.slot >= 0)
 #endif
     {
         counter_start();
@@ -76,7 +76,7 @@ public:
         : scope_(sp_profiler_scope_begin(sp_default_profiler(), region))
 #if defined(SP_USE_LIKWID) && !defined(SP_DISABLE_PROFILING)
           , counter_name_(sp_profiler_region_name(sp_default_profiler(), region)),
-          counter_active_(counter_name_ != 0)
+          counter_active_(counter_name_ != 0 && scope_.slot >= 0)
 #endif
     {
         counter_start();
@@ -187,22 +187,116 @@ inline void likwid_thread_init() noexcept
 #endif
 }
 
+/* Stop recording every region of a profiler for this object's lifetime -
+ * sp_profiler_pause()/sp_profiler_resume() as a scope. For a hot loop whose
+ * regions (its own, or those of library code it calls) should not be timed:
+ *
+ *     {
+ *         sp::Pause quiet;              // or SP_PROFILE_PAUSE();
+ *         for (long i = 0; i < n; ++i) {
+ *             deposit(particle[i]);     // regions inside record nothing
+ *         }
+ *     }
+ *
+ * Pauses nest. Calls already open when the pause starts are timed normally. */
+class Pause {
+public:
+    /* Pause the default context. */
+    Pause() noexcept
+        : profiler_(sp_default_profiler()), id_(sp_profiler_id(profiler_)), default_(true)
+    {
+        sp_profiler_pause(profiler_);
+    }
+
+    explicit Pause(sp_profiler *profiler) noexcept
+        : profiler_(profiler), id_(sp_profiler_id(profiler)), default_(false)
+    {
+        sp_profiler_pause(profiler_);
+    }
+
+    ~Pause()
+    {
+        /* A second sp_init() inside the pause replaces the default context;
+         * the one paused no longer exists, and the new one was never paused. */
+        if (!default_ || sp_profiler_id(sp_default_profiler()) == id_) {
+            sp_profiler_resume(profiler_);
+        }
+    }
+
+    Pause(const Pause &) = delete;
+    Pause &operator=(const Pause &) = delete;
+
+private:
+    sp_profiler *profiler_;
+    uint64_t id_;
+    bool default_;
+};
+
+namespace detail {
+
+/* The region handle one SP_PROFILE_SCOPE* call site resolved, kept in a
+ * function-local static so the name is looked up once per profiler rather
+ * than on every pass: the lookup compares the name against every registered
+ * region, which cost ~90 ns per scope with 50 regions. Zero-initialized, so
+ * it needs no guard. Re-resolved when the profiler is replaced (a new id) or
+ * the name pointer changes. */
+struct Site {
+    uint64_t profiler_id;
+    const char *name;
+    int region;
+};
+
+inline int site_region(
+    Site &site,
+    sp_profiler *profiler,
+    const char *name,
+    const char *tag,
+    const char *file,
+    int line) noexcept
+{
+    uint64_t id = sp_profiler_id(profiler);
+    int region;
+
+    if (id != 0 && site.profiler_id == id && site.name == name) {
+        return site.region;
+    }
+    region = sp_profiler_region_tagged(profiler, name, tag, file, line);
+    if (region != SP_INVALID_REGION) {
+        site.profiler_id = id;
+        site.name = name;
+        site.region = region;
+    }
+    return region;
+}
+
+} // namespace detail
+
 /* The object emitted by SP_PROFILE_SCOPE*. It always records the native
  * timeline and, with SP_USE_LIKWID, wraps that same named region in LIKWID's
  * marker API. */
 class ProfileScope {
 public:
-    ProfileScope(const char *name, const char *file, int line) noexcept
-        : scope_(sp_default_profiler(), sp_region_at(name, file, line))
+    /* A call site with a cached handle (every macro but
+     * SP_PROFILE_SCOPE_DYNAMIC). */
+    ProfileScope(
+        detail::Site &site,
+        sp_profiler *profiler,
+        const char *name,
+        const char *tag,
+        const char *file,
+        int line) noexcept
+        : scope_(profiler, detail::site_region(site, profiler, name, tag, file, line))
     {
     }
 
+    /* A name looked up on every pass. */
     ProfileScope(
         sp_profiler *profiler,
         const char *name,
+        const char *tag,
         const char *file,
         int line) noexcept
-        : scope_(profiler, sp_profiler_region_at(profiler, name, file, line))
+        : scope_(profiler, sp_profiler_region_tagged(profiler, name, tag, file, line))
     {
     }
 
@@ -230,25 +324,88 @@ private:
 #  define SP_DETAIL_FUNCTION_NAME __func__
 #endif
 
-/* These are deliberately the only recommended call-site macros. With
- * SP_DISABLE_PROFILING they do not evaluate their arguments, retain region
- * strings, instantiate objects, or reference the profiler ABI. */
-#ifdef SP_DISABLE_PROFILING
-#  define SP_PROFILE_SCOPE(name) ((void)0)
-#  define SP_PROFILE_SCOPE_CTX(profiler, name) ((void)0)
-#  define SP_PROFILE_FUNCTION() ((void)0)
-#  define SP_PROFILE_FUNCTION_CTX(profiler) ((void)0)
-#else
-#  define SP_PROFILE_SCOPE(name) \
-    ::sp::ProfileScope SP_DETAIL_JOIN(sp_profile_scope_, __LINE__)( \
-        (name), __FILE__, __LINE__)
-#  define SP_PROFILE_SCOPE_CTX(profiler, name) \
-    ::sp::ProfileScope SP_DETAIL_JOIN(sp_profile_scope_, __LINE__)( \
-        (profiler), (name), __FILE__, __LINE__)
-#  define SP_PROFILE_FUNCTION() SP_PROFILE_SCOPE(SP_DETAIL_FUNCTION_NAME)
-#  define SP_PROFILE_FUNCTION_CTX(profiler) \
-    SP_PROFILE_SCOPE_CTX((profiler), SP_DETAIL_FUNCTION_NAME)
+/* Compile-time detail levels. A scope of level L is compiled in when
+ * L <= SP_PROFILE_LEVEL, and otherwise compiled out completely, as with
+ * SP_DISABLE_PROFILING: no code, no strings, arguments not evaluated.
+ *
+ *   1  coarse regions - what SP_PROFILE_SCOPE and SP_PROFILE_FUNCTION are
+ *   2  finer regions
+ *   3  hot loops
+ *
+ * The default, 1, keeps fine and hot-loop scopes out of normal builds;
+ * -DSP_PROFILE_LEVEL=3 compiles them all in, 0 none. The level argument of
+ * the *_L macros must be the literal 1, 2 or 3. */
+#ifndef SP_PROFILE_LEVEL
+#  define SP_PROFILE_LEVEL 1
 #endif
+#if SP_PROFILE_LEVEL >= 1 && !defined(SP_DISABLE_PROFILING)
+#  define SP_DETAIL_AT_LEVEL_1(statement) statement
+#else
+#  define SP_DETAIL_AT_LEVEL_1(statement) ((void)0)
+#endif
+#if SP_PROFILE_LEVEL >= 2 && !defined(SP_DISABLE_PROFILING)
+#  define SP_DETAIL_AT_LEVEL_2(statement) statement
+#else
+#  define SP_DETAIL_AT_LEVEL_2(statement) ((void)0)
+#endif
+#if SP_PROFILE_LEVEL >= 3 && !defined(SP_DISABLE_PROFILING)
+#  define SP_DETAIL_AT_LEVEL_3(statement) statement
+#else
+#  define SP_DETAIL_AT_LEVEL_3(statement) ((void)0)
+#endif
+#define SP_DETAIL_AT_LEVEL(level, statement) SP_DETAIL_AT_LEVEL_##level(statement)
+
+/* One scope with a cached handle: a function-local static site and the
+ * object timing the enclosing block. */
+#define SP_DETAIL_SCOPE(profiler, tag, name) \
+    static ::sp::detail::Site SP_DETAIL_JOIN(sp_profile_site_, __LINE__); \
+    ::sp::ProfileScope SP_DETAIL_JOIN(sp_profile_scope_, __LINE__)( \
+        SP_DETAIL_JOIN(sp_profile_site_, __LINE__), (profiler), (name), (tag), \
+        __FILE__, __LINE__)
+
+/* The call-site macros. With SP_DISABLE_PROFILING (or a level above
+ * SP_PROFILE_LEVEL) they do not evaluate their arguments, retain region
+ * strings, instantiate objects, or reference the profiler ABI.
+ *
+ * `name` must point to the same string on every pass through a call site -
+ * a literal, __func__, or any string that outlives the program's use of the
+ * site - because the handle is cached against it. For a name built at run
+ * time, use SP_PROFILE_SCOPE_DYNAMIC, which looks it up on every pass.
+ *
+ * A `tag` makes the region opt-in: it records nothing unless the tag is
+ * enabled (sp_enable_tag(), or SCOPE_PROFILER_ENABLE_TAGS=<tag>), and a
+ * disabled region costs a few nanoseconds, with no clock read. */
+#define SP_PROFILE_SCOPE_L_CTX(profiler, level, name) \
+    SP_DETAIL_AT_LEVEL(level, SP_DETAIL_SCOPE((profiler), 0, (name)))
+#define SP_PROFILE_SCOPE_TAG_L_CTX(profiler, level, tag, name) \
+    SP_DETAIL_AT_LEVEL(level, SP_DETAIL_SCOPE((profiler), (tag), (name)))
+
+#define SP_PROFILE_SCOPE(name) SP_PROFILE_SCOPE_L_CTX(sp_default_profiler(), 1, name)
+#define SP_PROFILE_SCOPE_CTX(profiler, name) SP_PROFILE_SCOPE_L_CTX(profiler, 1, name)
+#define SP_PROFILE_FUNCTION() SP_PROFILE_SCOPE(SP_DETAIL_FUNCTION_NAME)
+#define SP_PROFILE_FUNCTION_CTX(profiler) SP_PROFILE_SCOPE_CTX(profiler, SP_DETAIL_FUNCTION_NAME)
+
+#define SP_PROFILE_SCOPE_L(level, name) \
+    SP_PROFILE_SCOPE_L_CTX(sp_default_profiler(), level, name)
+#define SP_PROFILE_FUNCTION_L(level) SP_PROFILE_SCOPE_L(level, SP_DETAIL_FUNCTION_NAME)
+
+#define SP_PROFILE_SCOPE_TAG(tag, name) \
+    SP_PROFILE_SCOPE_TAG_L_CTX(sp_default_profiler(), 1, tag, name)
+#define SP_PROFILE_SCOPE_TAG_CTX(profiler, tag, name) \
+    SP_PROFILE_SCOPE_TAG_L_CTX(profiler, 1, tag, name)
+#define SP_PROFILE_SCOPE_TAG_L(level, tag, name) \
+    SP_PROFILE_SCOPE_TAG_L_CTX(sp_default_profiler(), level, tag, name)
+#define SP_PROFILE_FUNCTION_TAG(tag) SP_PROFILE_SCOPE_TAG(tag, SP_DETAIL_FUNCTION_NAME)
+
+/* A scope whose name is computed at run time: looked up on every pass. */
+#define SP_PROFILE_SCOPE_DYNAMIC(name) \
+    SP_DETAIL_AT_LEVEL(1, ::sp::ProfileScope SP_DETAIL_JOIN(sp_profile_scope_, __LINE__)( \
+        sp_default_profiler(), (name), 0, __FILE__, __LINE__))
+
+/* sp::Pause on the default context for the rest of the enclosing block;
+ * compiled out with SP_DISABLE_PROFILING. */
+#define SP_PROFILE_PAUSE() \
+    SP_DETAIL_AT_LEVEL(1, ::sp::Pause SP_DETAIL_JOIN(sp_profile_pause_, __LINE__))
 
 /* Include last: the declarations and C++ wrappers above must already be
  * visible, and the implementation's feature-test macros must precede its own
