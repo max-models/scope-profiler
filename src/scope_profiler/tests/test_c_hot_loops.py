@@ -335,7 +335,8 @@ def test_both_clocks_land_on_pythons_timeline(tmp_path, clock):
     start = int(region.start_times_ns[0])
     duration = int(region.durations_ns[0])
     assert before <= start <= start + duration <= after
-    assert 20_000_000 <= duration < 40_000_000
+    # Loaded CI runners (macOS) oversleep by tens of ms; a wrong tick scale is off by far more.
+    assert 20_000_000 <= duration < 200_000_000
     assert abs(stats_total - duration) <= 1_000
 
 
