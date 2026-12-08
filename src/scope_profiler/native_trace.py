@@ -762,6 +762,67 @@ def load_traces(inputs, label: str | None = None):
     )
 
 
+def parse_work_units(specs) -> list[tuple[str, str]]:
+    """``["b4.*=cell", ...]`` as ``[("b4.*", "cell"), ...]``, in the order given.
+
+    Raises
+    ------
+    ValueError
+        If a spec has no ``=``, or an empty pattern or unit.
+    """
+    pairs = []
+    for spec in specs or ():
+        pattern, sep, unit = str(spec).partition("=")
+        if not sep or not pattern.strip() or not unit.strip():
+            raise ValueError(f"--work-unit expects PATTERN=UNIT, got {spec!r}")
+        pairs.append((pattern.strip(), unit.strip()))
+    return pairs
+
+
+def apply_work_units(results, work_units) -> int:
+    """Give the work of the regions whose names match a pattern its unit.
+
+    ``sp_work()`` in C and Fortran reports an amount without a unit; this sets
+    ``work_unit``, the field ``work_unit`` of the Python API writes, on every
+    call of a matching region that reported work and has no unit yet. The first
+    matching pattern (``fnmatch``, on the region name) wins.
+
+    Parameters
+    ----------
+    results : ProfilingResults
+        The run, changed in place.
+    work_units : sequence of (str, str)
+        ``(pattern, unit)`` pairs, e.g. ``[("b4.*", "cell")]``.
+
+    Returns
+    -------
+    int
+        The number of regions that got a unit.
+    """
+    import fnmatch
+
+    changed = 0
+    for region in results.get_regions():
+        unit = next(
+            (
+                u
+                for pattern, u in work_units
+                if fnmatch.fnmatchcase(region.name, pattern)
+            ),
+            None,
+        )
+        if unit is None:
+            continue
+        touched = False
+        for data in region.regions.values():
+            for values in data.event_metadata:
+                if "work" in values and values.get("work_unit") is None:
+                    values["work_unit"] = unit
+                    touched = True
+        changed += touched
+    return changed
+
+
 def write_results(results, output_path):
     """Write any :class:`ProfilingResults` out as a standard HDF5 file.
 
@@ -849,7 +910,7 @@ def write_results(results, output_path):
     return output_path
 
 
-def convert_traces(inputs, output_path, label: str | None = None):
+def convert_traces(inputs, output_path, label: str | None = None, work_units=None):
     """Convert Fortran traces into a standard scope-profiler HDF5 file.
 
     The result is indistinguishable from one a Python run wrote, so
@@ -864,6 +925,9 @@ def convert_traces(inputs, output_path, label: str | None = None):
         HDF5 file to write.
     label : str, optional
         Name for the run; defaults to the output file's stem.
+    work_units : sequence of (str, str), optional
+        ``(pattern, unit)`` pairs giving the work of matching regions a unit
+        (see :func:`apply_work_units`).
 
     Returns
     -------
@@ -871,7 +935,7 @@ def convert_traces(inputs, output_path, label: str | None = None):
         The file that was written.
     """
     output_path = Path(output_path)
-    return write_results(
-        load_traces(inputs, label=label or output_path.stem),
-        output_path,
-    )
+    results = load_traces(inputs, label=label or output_path.stem)
+    if work_units:
+        apply_work_units(results, work_units)
+    return write_results(results, output_path)

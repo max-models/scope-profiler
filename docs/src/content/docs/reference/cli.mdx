@@ -259,6 +259,27 @@ Calls without a `work` value count towards neither the work nor its time. Sort
 by it with `--sort per_work`, and compare it with `diff --metric per_work`. It
 needs per-call data, so not `aggregation_mode`.
 
+A region can declare its own work, which is how a library reports it:
+
+```python
+prof = sp.library("mylib")
+
+
+@prof.profile("deposit", work=lambda self, markers: len(markers), work_unit="markers")
+def deposit(self, markers): ...
+
+
+with prof.region("smooth", work=n_cells, work_unit="cell-updates"):
+    smooth()
+```
+
+`work` of `sp.profile` (and of a library's `profile`) is a number or a callable
+that receives the decorated function's arguments; of `sp.region`, a number. Only
+that region's calls report it, and only when they are recorded: while the
+region is disabled (its library's opt-in tag off, or no profiler set up) the
+callable is never called and the function stays unwrapped, and in
+`aggregation_mode` the work is skipped instead of raising.
+
 See
 [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) for what each metadata field means.
 
@@ -510,6 +531,23 @@ prints a note when its `package.json` lacks them), and the generated directories
 `.gitignore`: `src/content/docs/profiling/`, `public/profiling/` and
 `src/components/scope-profiler/`.
 
+`scope-profiler site init` scaffolds such a section in a code's repository:
+
+```bash
+scope-profiler site init                     # in the code's repository; the code is its directory name
+scope-profiler site init path/to/mycode --code mycode --case heat_strong
+```
+
+It writes `profiling/profiling.yaml` (the manifest, with one case whose executions are the case
+folders `scope-profiler jobs` uploads), `profiling/fetch_data.sh` (a shallow, sparse clone of the
+code's folder of the results repository), an example case (`profiling/<case>.py` and its jobs case
+file `profiling/<case>.toml`, whose `[store]` uploads to `<code>/{label}`), the generated
+directories in `docs/.gitignore`, and a `profiling` target in the `Makefile`. It never overwrites
+a file, and prints what it cannot edit safely: the sidebar and nav entry of `astro.config.mjs`,
+the docs workflow's `pre-build`, the npm packages and the `scope-profiler[pproc,site]` docs extra.
+`--section`, `--base` (default `/<code>`), `--results-url` (default
+`https://github.com/max-models/profiling-catalog`) and `--docs` change what it writes.
+
 The manifest lists *cases*, each a set of runs shown together:
 
 ```yaml
@@ -527,9 +565,10 @@ cases:
     speedup_x: auto             # auto, ranks, nodes, threads or cores
     info: {commit: 843a82cd, date: 2026-10-16}
     files: [scripts/run.py]     # attached to every run of the case
+    columns: [grid, patches]    # optional: the facts the runs table shows (see below)
     runs:
       - {path: data/np1.h5, label: 1 rank, files: [params/np1.yml]}
-      - {path: "data/np*.h5", files: ["params/{stem}.yml"]}   # globs, relative to the manifest
+      - {path: "data/np*.h5", files: ["params/{stem}.yml"], info: {grid: 256^3}}   # globs, relative to the manifest
 ```
 
 `base` is the base path the site is served from (`/` plus the repository name on GitHub Pages,
@@ -550,6 +589,16 @@ without its extension, so `params/{stem}.yml` names each run's own file. Text fi
 are shown; larger or binary ones are only offered for download. What `info` says about a case (a
 commit, a system) is shown as metadata, at the end of the case page and ahead of each run's own
 metadata.
+
+What sets a run apart without naming it (its mesh, its number of patches) goes into the runs
+table as columns. A run's `info` in the manifest, and in a profiling job the `info` of its launch
+(`[[launch]] info = {cells = "256^3"}`), give a column per key, in the order they first appear,
+and the same rows on the run's page. A case's `columns` (also under `defaults`) picks the columns
+and their order instead, and may name values only the program knows: a listed key is looked up in
+the run's `info`, then in the `run_metadata.json` the program wrote in its run directory (which a
+profiling job keeps as `application_metadata`), so a script can record its patches or load
+imbalance at run time. Nothing the program recorded is published unless `columns` names it. The
+values must be single values, not lists or mappings.
 
 A case that is run again and again, such as a nightly job, lists `executions` instead of `runs`:
 
@@ -574,6 +623,11 @@ directory. A case folder that [`scope-profiler jobs`](/scope-profiler/guide/jobs
 execution as it stands: with `path: "<label>/{execution}/run*/profiling_data.h5"` its
 `case_metadata.json` gives the date, commit, branch and cluster (never the host or environment it
 also records), and the runs that left no profile are listed as failed runs, with their job state.
+
+A pattern that matches nothing yet, as for a profiling case before its first upload, is not an
+error: `--check` warns, and the case gets a page saying it has no runs yet (with its description,
+tags and code, and how its runs arrive), listed as such on the index. A `runs` path that matches
+nothing is still an error, since that is a typo.
 
 A run is named by its label in the manifest, else by the label in its profile or its file name,
 unless that says nothing (`profiling_data`, `run01`) or another run of the case has the same name:

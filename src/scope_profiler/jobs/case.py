@@ -164,6 +164,18 @@ def _substitute(text: str, values: dict[str, str]) -> str:
     )
 
 
+def _launch_info(info: dict[str, Any] | None, values: dict[str, Any]) -> dict[str, Any]:
+    """A launch's ``info`` with its placeholders filled in; a number stays a number."""
+    text = {key: str(value) for key, value in values.items()}
+    out: dict[str, Any] = {}
+    for key, value in (info or {}).items():
+        if isinstance(value, str):
+            filled = _substitute(value, text)
+            value = int(filled) if filled != value and filled.isdigit() else filled
+        out[str(key)] = value
+    return out
+
+
 def _render_command(
     command: Sequence[str] | str,
     values: dict[str, str],
@@ -486,6 +498,7 @@ class ProfilingCase:
         metadata: dict[str, Any] | None = None,
         cluster: str | ClusterPreset | None = None,
         sbatch: dict[str, Any] | None = None,
+        info: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Run (locally) or submit (SLURM) the case once, with ``ntasks`` ranks.
 
@@ -503,12 +516,20 @@ class ProfilingCase:
             Environment variables of this launch only, e.g.
             ``{"CUNUMPY_BACKEND": "cupy"}``.
         metadata : dict or None
-            Recorded in this run's metadata, e.g. ``{"backend": "gpu"}``.
+            Recorded in this run's metadata, e.g. ``{"backend": "gpu"}``. A
+            catalogue (``scope-profiler site``) names the run after these values
+            (``np4 · gpu``), so they are for what sets runs apart.
         cluster : str or ClusterPreset or None
             Preset of this launch (e.g. a GPU partition), overriding the case's.
         sbatch : dict or None
             ``#SBATCH`` pragmas overriding those of the preset, e.g.
             ``{"time": "00:30:00"}``.
+        info : dict or None
+            Facts about this run that do not set it apart, e.g.
+            ``{"cells": "256^3", "levels": 3}``: a catalogue shows each key as a
+            column of the runs table and on the run's page. String values may
+            hold ``{ntasks}``, ``{nodes}``, ``{launch_id}`` and ``{label}``; a value
+            that is only a number then is stored as one.
 
         Returns
         -------
@@ -584,6 +605,15 @@ class ProfilingCase:
             "args": [str(arg) for arg in args],
             "env": dict(env or {}),
             "metadata": dict(metadata or {}),
+            "info": _launch_info(
+                info,
+                {
+                    "ntasks": ntasks,
+                    "nodes": nodes,
+                    "launch_id": launch_id,
+                    "label": self.label,
+                },
+            ),
             "cluster": preset.name if isinstance(preset, ClusterPreset) else None,
             "scheduler": self.scheduler,
             "job_id": job_id,

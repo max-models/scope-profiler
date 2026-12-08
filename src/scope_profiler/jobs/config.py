@@ -17,6 +17,7 @@ they are copied::
     [[launch]]                 # one table per group of launches
     ntasks = [1, 2, 4, 8]      # an int or a list
     sbatch = { time = "00:10:00" }
+    info = { cells = "256^3" } # optional: columns of the catalogue's runs table
 
     [variants.jacobi]          # optional: one case per variant
     args = ["--solver", "jacobi"]
@@ -59,7 +60,16 @@ _CASE_KEYS = {f.name for f in dataclasses.fields(ProfilingCase) if f.init} - {
     "store",
     "upload",
 }
-_LAUNCH_KEYS = {"ntasks", "nodes", "args", "env", "metadata", "cluster", "sbatch"}
+_LAUNCH_KEYS = {
+    "ntasks",
+    "nodes",
+    "args",
+    "env",
+    "metadata",
+    "info",
+    "cluster",
+    "sbatch",
+}
 _VARIANT_KEYS = {"args", "env", "metadata", "description", "name"}
 _TOP_KEYS = {"case", "launch", "variants", "store", "clusters"}
 

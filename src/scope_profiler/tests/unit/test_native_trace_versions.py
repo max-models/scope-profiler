@@ -196,3 +196,92 @@ def test_import_native_keeps_the_work(tmp_path):
     output = convert_traces(path, tmp_path / "out.h5")
 
     assert read_h5(output)["push"].work_totals == (4.0, 100e-9, None)
+
+
+def test_import_native_gives_the_work_a_unit_per_region_pattern(tmp_path, capsys):
+    from scope_profiler import read_h5
+    from scope_profiler.__main__ import main as cli_main
+
+    path = tmp_path / "v3_rank00000.spt"
+    _write_v3_trace(
+        path,
+        rank=0,
+        regions={
+            "b4.halos": ([0], [100], [18432.0]),
+            "b6.deposit": ([200], [300], [5.0]),
+            "other": ([400], [500], [2.0]),
+        },
+    )
+    output = tmp_path / "out.h5"
+
+    assert (
+        cli_main(
+            [
+                "import-native",
+                str(path),
+                "-o",
+                str(output),
+                "-q",
+                "--work-unit",
+                "b4.*=cell",
+                "--work-unit",
+                "b*=marker",
+            ]
+        )
+        == 0
+    )
+
+    results = read_h5(output)
+    assert results["b4.halos"].work_totals[2] == "cell"
+    assert results["b6.deposit"].work_totals[2] == "marker"
+    assert results["other"].work_totals[2] is None
+    assert results["b4.halos"].work_totals[0] == 18432.0
+
+
+def test_import_native_merge_gives_only_the_imported_regions_a_unit(tmp_path):
+    import scope_profiler as sp
+    from scope_profiler import ProfileManager, read_h5
+    from scope_profiler.__main__ import main as cli_main
+
+    python_profile = tmp_path / "python.h5"
+    ProfileManager.reset()
+    ProfileManager.setup(file_path=str(python_profile))
+    with sp.work(3), ProfileManager.region("py.step"):
+        pass
+    ProfileManager.finalize(verbose=False)
+    ProfileManager.reset()
+    trace = tmp_path / "v3_rank00000.spt"
+    _write_v3_trace(trace, rank=0, regions={"c.step": ([0], [100], [7.0])})
+    output = tmp_path / "merged.h5"
+
+    assert (
+        cli_main(
+            [
+                "import-native",
+                str(trace),
+                "--merge",
+                str(python_profile),
+                "-o",
+                str(output),
+                "-q",
+                "--work-unit",
+                "*=cell",
+            ]
+        )
+        == 0
+    )
+
+    results = read_h5(output)
+    assert results["c.step"].work_totals[2] == "cell"
+    assert results["py.step"].work_totals[2] is None
+
+
+@pytest.mark.parametrize("spec", ["cell", "=cell", "b4.*="])
+def test_a_bad_work_unit_is_refused(tmp_path, spec):
+    from scope_profiler.__main__ import main as cli_main
+    from scope_profiler.native_trace import parse_work_units
+
+    with pytest.raises(ValueError, match="PATTERN=UNIT"):
+        parse_work_units([spec])
+    with pytest.raises(SystemExit):
+        cli_main(["import-native", str(tmp_path), "--work-unit", spec])

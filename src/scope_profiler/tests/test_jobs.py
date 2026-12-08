@@ -630,6 +630,7 @@ env = {{ MODE = "toml" }}
 [[launch]]
 ntasks = [1, 1]
 args = ["--n", "4"]
+info = {{ cells = "{{ntasks}}", run = "launch {{launch_id}}", grid = "64^3", steps = 3 }}
 
 [variants.a]
 args = ["--a"]
@@ -656,6 +657,9 @@ def test_case_toml_runs_every_variant(app):
     ]
     run = json.loads((packages[1] / "run02" / "run_metadata.json").read_text())
     assert run["application_metadata"] == {"argv": ["--b", "--n", "4"], "mode": "b"}
+    # A launch's info, with its placeholders filled in and numbers kept as numbers.
+    assert run["info"] == {"cells": 1, "run": "launch 2", "grid": "64^3", "steps": 3}
+    assert run["metadata"] == {}
     case_meta = json.loads((packages[1] / "case_metadata.json").read_text())
     assert case_meta["metadata"] == {"variant": "b"}
     assert case_meta["general_information"]["description"] == "variant b"

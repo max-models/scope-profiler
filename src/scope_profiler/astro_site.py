@@ -140,6 +140,7 @@ _CASE_KEYS = {
     "metadata",
     "files",
     "regression",
+    "columns",
 }
 _EXECUTION_KEYS = {"id", "label", "date", "info", "runs"}
 _DEFAULT_KEYS = {
@@ -151,8 +152,9 @@ _DEFAULT_KEYS = {
     "charts",
     "metadata",
     "regression",
+    "columns",
 }
-_RUN_KEYS = {"path", "label", "files", "images"}
+_RUN_KEYS = {"path", "label", "files", "images", "info"}
 _DISCOVER_KEYS = {"path", "meta"}
 _CODE_KEYS = {"path", "url", "label"}
 #: The figures a page can show: images, and PDFs that open on their own.
@@ -175,6 +177,14 @@ class RunSpec:
     #: What sets the run apart besides its parallelism (a backend, a variant), from the
     #: metadata ``scope-profiler jobs`` recorded for its launch; part of its label.
     variant: str | None = None
+    #: Facts about this run (AMR levels, cells, ...), shown as columns of the runs table
+    #: and on the run's page: the run's ``info`` in the manifest, or the ``info`` of its
+    #: launch in a profiling job.
+    info: tuple[tuple[str, object], ...] = ()
+    #: The single values of the ``run_metadata.json`` the program wrote in its run
+    #: directory (a profiling job keeps it as ``application_metadata``); shown only
+    #: for the keys a case lists in ``columns``.
+    application: tuple[tuple[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -225,6 +235,12 @@ class Case:
     executions: tuple[Execution, ...] = ()
     images: tuple[Path, ...] = ()
     code: tuple[CodeSpec, ...] = ()
+    #: The columns of the runs table, looked up in each run's ``info`` and then in what
+    #: the program recorded; None shows every key of the runs' ``info``.
+    columns: tuple[str, ...] | None = None
+    #: The executions pattern of a case that has no runs yet (nothing matches it, as for
+    #: a profiling case before its first upload); its page says so.
+    awaiting: str | None = None
 
 
 @dataclass(frozen=True)
@@ -389,6 +405,17 @@ def _expand_code(value, where: str, root: Path) -> tuple[CodeSpec, ...]:
     return tuple(specs)
 
 
+def _run_info(value, where: str) -> tuple[tuple[str, object], ...]:
+    """A run's ``info``: a mapping of names to plain values, in the order given."""
+    info = _mapping(value, where)
+    for key, item in info.items():
+        if isinstance(item, (dict, list)):
+            raise SiteError(
+                f"{where}.{key} must be a single value, not a list or mapping"
+            )
+    return tuple((str(key), item) for key, item in info.items())
+
+
 def _expand_runs(runs, where: str, root: Path) -> tuple[RunSpec, ...]:
     if not isinstance(runs, list) or not runs:
         raise SiteError(f"{where}.runs must be a non-empty list")
@@ -404,6 +431,7 @@ def _expand_runs(runs, where: str, root: Path) -> tuple[RunSpec, ...]:
         pattern = _text(entry["path"], f"{here}.path")
         label = entry.get("label")
         label = None if label is None else _text(label, f"{here}.label")
+        info = _run_info(entry.get("info") or {}, f"{here}.info")
         full = pattern if os.path.isabs(pattern) else str(root / pattern)
         if glob.has_magic(full):
             matches = sorted(
@@ -427,6 +455,7 @@ def _expand_runs(runs, where: str, root: Path) -> tuple[RunSpec, ...]:
                     _expand_figures(
                         entry.get("images"), f"{here}.images", root, Path(match).stem
                     ),
+                    info=info,
                 )
                 for match in matches
             )
@@ -443,6 +472,7 @@ def _expand_runs(runs, where: str, root: Path) -> tuple[RunSpec, ...]:
                     _expand_figures(
                         entry.get("images"), f"{here}.images", root, Path(full).stem
                     ),
+                    info=info,
                 )
             )
     return tuple(specs)
@@ -529,11 +559,31 @@ def _jobs_package_meta(directory: Path) -> dict:
     return meta
 
 
-def _run_variants(runs: list[str]) -> list[str | None]:
-    """The variant of each run, from the ``run_metadata.json`` a profiling job wrote beside it."""
-    return [
-        _variant_of(_read_json(Path(run).parent / "run_metadata.json")) for run in runs
-    ]
+def _scalars(value) -> tuple[tuple[str, object], ...]:
+    """The keys of a mapping whose values are single values (not lists or mappings)."""
+    if not isinstance(value, dict):
+        return ()
+    return tuple(
+        (str(key), item)
+        for key, item in value.items()
+        if not isinstance(item, (dict, list))
+    )
+
+
+def _job_runs(runs: list[str]) -> list[RunSpec]:
+    """The runs of a profiling job's case folder, with the variant and info of each launch."""
+    specs = []
+    for run in runs:
+        record = _read_json(Path(run).parent / "run_metadata.json")
+        specs.append(
+            RunSpec(
+                Path(run),
+                variant=_variant_of(record),
+                info=_scalars(record.get("info")),
+                application=_scalars(record.get("application_metadata")),
+            )
+        )
+    return specs
 
 
 def _discover_executions(spec: dict, where: str, root: Path) -> tuple[Execution, ...]:
@@ -602,10 +652,7 @@ def _discover_executions(spec: dict, where: str, root: Path) -> tuple[Execution,
             Execution(
                 id=slug,
                 label=label,
-                runs=tuple(
-                    RunSpec(Path(run), variant=variant)
-                    for run, variant in zip(runs, _run_variants(runs))
-                ),
+                runs=tuple(_job_runs(runs)),
                 date=None if date is None else str(date),
                 info={
                     **{str(key): value for key, value in info.items()},
@@ -623,8 +670,7 @@ def _discover_executions(spec: dict, where: str, root: Path) -> tuple[Execution,
                 failed=tuple(meta.get("failed") or ()),
             )
         )
-    if not found:
-        raise SiteError(f"{here}: no directory matches {pattern!r}")
+    # Nothing yet (a profiling case before its first upload): the case waits for runs.
     if all(item.date for item in found):
         found.sort(key=lambda item: item.date)
     return tuple(found)
@@ -758,6 +804,11 @@ def load_manifest(path: str | Path) -> Manifest:
         tags = raw.get("tags") or []
         if not isinstance(tags, list):
             raise SiteError(f"{where}.tags must be a list")
+        columns = merged.get("columns")
+        if columns is not None:
+            if not isinstance(columns, list):
+                raise SiteError(f"{where}.columns must be a list of names")
+            columns = tuple(_text(name, f"{where}.columns") for name in columns)
         info = _mapping(raw.get("info") or {}, f"{where}.info")
         group = raw.get("group")
         if group is not None:
@@ -771,6 +822,12 @@ def load_manifest(path: str | Path) -> Manifest:
             if "executions" in raw
             else ()
         )
+        # Only a pattern can find no executions; a list of them always names some.
+        awaiting = (
+            raw["executions"]["path"]
+            if "executions" in raw and not executions
+            else None
+        )
         cases.append(
             Case(
                 id=case_id,
@@ -779,6 +836,8 @@ def load_manifest(path: str | Path) -> Manifest:
                 runs=(
                     executions[-1].runs
                     if executions
+                    else ()
+                    if awaiting is not None
                     else _expand_runs(raw.get("runs"), where, root)
                 ),
                 description=_text(raw.get("description", ""), f"{where}.description"),
@@ -796,6 +855,8 @@ def load_manifest(path: str | Path) -> Manifest:
                 files=_expand_files(raw.get("files"), f"{where}.files", root),
                 images=_expand_figures(raw.get("images"), f"{where}.images", root),
                 code=_expand_code(raw.get("code"), f"{where}.code", root),
+                columns=columns,
+                awaiting=awaiting,
             ),
         )
     return Manifest(
@@ -880,6 +941,7 @@ class _LoadedRun:
     files: tuple[Path, ...] = ()
     images: tuple[Path, ...] = ()
     variant: str | None = None
+    info: tuple[tuple[str, object], ...] = ()
 
 
 #: File names that say nothing about the run: a profile named like this is called by its
@@ -887,6 +949,23 @@ class _LoadedRun:
 _GENERIC_NAME = re.compile(
     r"^(profiling_data|profile|prof|data|results?|run[_-]?\d*)$", re.IGNORECASE
 )
+
+
+def _columns_of(spec: RunSpec, columns) -> tuple[tuple[str, object], ...]:
+    """A run's facts for its table row and page: its ``info``, or the case's ``columns``.
+
+    A listed column is looked up in the run's ``info``, then in what the program
+    recorded (``application``); one found in neither is left out.
+    """
+    if columns is None:
+        return spec.info
+    sources = (dict(spec.info), dict(spec.application))
+    return tuple(
+        (name, source[name])
+        for name in columns
+        for source in [next((s for s in sources if name in s), None)]
+        if source is not None
+    )
 
 
 def _load_runs(case: Case) -> list[_LoadedRun]:
@@ -937,7 +1016,14 @@ def _load_runs(case: Case) -> list[_LoadedRun]:
         attached = tuple(dict.fromkeys([*case.files, *spec.files]))
         loaded.append(
             _LoadedRun(
-                slug, label, results, spec.path, attached, spec.images, spec.variant
+                slug,
+                label,
+                results,
+                spec.path,
+                attached,
+                spec.images,
+                spec.variant,
+                _columns_of(spec, case.columns),
             )
         )
     return loaded
@@ -1002,6 +1088,22 @@ def _plain(value) -> str:
     if isinstance(value, (list, dict)):
         value = json.dumps(value, ensure_ascii=False)
     return str(value)
+
+
+def _add_info_columns(runs_model: dict, infos, order=None) -> None:
+    """Give a runs table a column per key of the runs' facts.
+
+    In the order of ``order`` (a case's ``columns``) when given, else as they first
+    appear; a key no run has gets no column.
+    """
+    present = list(dict.fromkeys(key for info in infos for key, _ in info))
+    columns = [key for key in order if key in present] if order else present
+    runs_model["info_columns"] = columns
+    for row, info in zip(runs_model["rows"], infos):
+        values = dict(info)
+        row["info"] = [
+            _plain(values[key]) if key in values else None for key in columns
+        ]
 
 
 def _copy_files(
@@ -1638,6 +1740,14 @@ def _with_trend(chart_data, history, directory: Path, url_base: str, files) -> d
     return {**chart_data, "panels": [*chart_data["panels"], panel]}
 
 
+def _awaiting_note(case: Case) -> str:
+    """The warning for a case whose executions pattern matches nothing yet."""
+    return (
+        f"case {case.id!r} has no runs yet: nothing matches {case.awaiting!r}; "
+        "its page says so until the first upload"
+    )
+
+
 def _index_page(manifest: Manifest, summaries: list[dict], catalogue_link: str) -> str:
     rows = []
     with_executions = any("executions" in summary for summary in summaries)
@@ -1645,13 +1755,18 @@ def _index_page(manifest: Manifest, summaries: list[dict], catalogue_link: str) 
         case = summary["case"]
         group = f"{slugify(case.group)}/" if case.group else ""
         ranks = sorted({run["ranks"] for run in summary["runs"]})
-        rank_text = str(ranks[0]) if len(ranks) == 1 else f"{ranks[0]}-{ranks[-1]}"
+        if not ranks:
+            rank_text = "-"
+        elif len(ranks) == 1:
+            rank_text = str(ranks[0])
+        else:
+            rank_text = f"{ranks[0]}-{ranks[-1]}"
         rows.append(
             [
                 f"[{_mdx(case.title)}]({catalogue_link}{group}{case.id}/)",
                 _mdx(case.group or ""),
                 ", ".join(_code(tag) for tag in case.tags),
-                str(len(case.runs)),
+                str(len(case.runs)) if case.awaiting is None else "no runs yet",
                 rank_text,
                 *([str(summary.get("executions", 1))] if with_executions else []),
             ],
@@ -1852,6 +1967,7 @@ def build_site(
                     row["host"] = None
                     if row["file"]:
                         row["file"] = {"name": row["file"]["name"], "path": None}
+            _add_info_columns(report["runs"], [run.info for run in runs], case.columns)
             variants = list(dict.fromkeys(run.variant or "" for run in runs))
             if with_charts and case.scaling != "none" and len(variants) > 1:
                 # Runs of several variants (a CPU and a GPU backend): one set of scaling
@@ -1939,7 +2055,11 @@ def build_site(
             )
             if private and run_report["meta"]["file"]:
                 run_report["meta"]["file"]["path"] = None
-            run_report["metadata"] = [*info_rows, *run_report["metadata"]]
+            run_report["metadata"] = [
+                *info_rows,
+                *([str(key), _plain(value)] for key, value in run.info),
+                *run_report["metadata"],
+            ]
             run_charts = None
             if with_charts:
                 run_charts = _chart_data(
@@ -2001,7 +2121,7 @@ def build_site(
         """A page that compares runs of any two executions of a case."""
         import copy
 
-        runs, groups = [], []
+        runs, groups, infos = [], [], []
         for execution, _, loaded in units:
             for run in loaded:
                 # One list of runs, each named after its execution as well.
@@ -2009,6 +2129,7 @@ def build_site(
                 results.label = f"{execution.label} · {run.label}"
                 runs.append(results)
                 groups.append(execution.label)
+                infos.append(run.info)
         include = list(case.include) if case.include else None
         exclude = list(case.exclude) if case.exclude else None
         ranks = list(case.ranks) if case.ranks else None
@@ -2019,6 +2140,7 @@ def build_site(
             row["host"] = None
             if row["file"]:
                 row["file"] = {"name": row["file"]["name"], "path": None}
+        _add_info_columns(report["runs"], infos, case.columns)
         dataset = report["dataset"]
         for entry, group_name in zip(dataset["runs"], groups):
             entry["group"] = group_name
@@ -2082,9 +2204,61 @@ def build_site(
             files,
         )
 
+    def build_awaiting(case, relative, case_order):
+        """The page of a case without runs yet: what it is, and how its runs arrive."""
+        case_page = content / relative.parent / f"{case.id}.mdx"
+        case_url = f"/{section}/{relative.as_posix()}"
+        code = _attach_code(
+            case.code,
+            f"case {case.id!r}",
+            public / relative / "_case",
+            f"{case_url}/_case",
+            files,
+        )
+        _write(
+            case_page.with_name(f"{case.id}.data.json"),
+            _dump_json({"code": code}),
+            files,
+        )
+        body = []
+        if case.description:
+            body.append(_mdx(case.description))
+        if case.tags:
+            body.append("Tags: " + ", ".join(_code(tag) for tag in case.tags))
+        body.append(
+            ":::note[No runs yet]\n"
+            "No run of this case has been uploaded yet. Its runs arrive when its "
+            "profiling jobs case file is run on a cluster with "
+            "`scope-profiler jobs run <case>.toml --upload`, and appear here with the "
+            f"next build of the site (they are found by {_code(case.awaiting)}).\n"
+            ":::"
+        )
+        names = []
+        if code:
+            names.append("Files")
+            body.append("## Code\n\n<Files data={data} files={data.code} />")
+        _write(
+            case_page,
+            _frontmatter(
+                case.title, case.description, label=case.title, order=case_order
+            )
+            + "\n\n"
+            + f'import data from "./{case.id}.data.json";\n'
+            + _import_lines(case_page.parent, components, names)
+            + "\n\n"
+            + "\n\n".join(body)
+            + "\n",
+            files,
+        )
+
     for case_order, case in enumerate(manifest.cases, start=1):
         group = slugify(case.group) if case.group else None
         relative = Path(group, case.id) if group else Path(case.id)
+        if case.awaiting is not None:
+            build_awaiting(case, relative, case_order)
+            notes.append(_awaiting_note(case))
+            summaries.append({"case": case, "runs": [], "executions": 0})
+            continue
         if not case.executions:
             summaries.append(
                 {"case": case, "runs": build_unit(case, relative, case_order)}

@@ -397,6 +397,9 @@ call sp_end(solve)
 `amount` is `real(real64)`. A second call before `sp_end` replaces the value;
 calls without one count towards neither the work nor its time. Outside an open
 call of the region it reports `SP_ERR_UNMATCHED_END`.
+The amount has no unit: `scope-profiler import-native --work-unit 'solve*=cell'`
+gives the work of matching regions one (see
+[the C guide](/scope-profiler/guide/c/#time-per-unit-of-work)).
 
 ### Source locations
 
