@@ -352,7 +352,7 @@ int main(void)
     )
     run(executable, tmp_path)
 
-    ranks, metadata = read_native_h5(tmp_path / "empty_rank00000.h5")
+    ranks, metadata, _ = read_native_h5(tmp_path / "empty_rank00000.h5")
     assert ranks == {}
     assert metadata["source"] == "native"
     assert read_h5(tmp_path / "empty_rank00000.h5").get_regions() == []
@@ -554,3 +554,30 @@ def test_hdf5_output_carries_the_work_of_each_call(tmp_path):
         {"work": 2.5},
     )
     assert push.work_totals[0] == 3.0
+
+
+def test_hdf5_output_carries_the_thread_table(tmp_path):
+    """The thread table and per-call threads, as a Python run stores them."""
+    from scope_profiler.tests.test_native_threads import PTHREAD_PROGRAM
+
+    executable = build_with_hdf5(tmp_path, PTHREAD_PROGRAM, name="threads")
+    run(executable, tmp_path)
+    path = tmp_path / "threads_rank00000.h5"
+
+    results = read_h5(path)
+    threads = results.threads[0]
+    assert threads[0].name == "main"
+    assert sorted(t.name for t in threads[1:]) == [f"worker {i}" for i in range(4)]
+    inner = results["inner"][0]
+    assert np.bincount(inner.thread_ids, minlength=5)[1:].tolist() == [100] * 4
+    # Thread lifetimes are on the events' timeline.
+    origin = results.metadata["start_time_ns"]
+    for thread in threads[1:]:
+        calls = inner.start_times_ns[inner.thread_ids == thread.index] - origin
+        assert thread.start_time * 1e9 <= calls.min() + 1
+        assert thread.end_time * 1e9 >= calls.max() - 1
+
+    # Imported, the same threads come back on the merged timeline.
+    merged = load_traces(path)
+    assert [t.name for t in merged.threads[0]] == [t.name for t in threads]
+    assert merged["inner"][0].thread_ids.tolist() == inner.thread_ids.tolist()

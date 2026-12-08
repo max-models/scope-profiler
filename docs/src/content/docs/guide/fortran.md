@@ -193,6 +193,39 @@ recover, and reading the trace back raises `NestingError`. The timings
 themselves are still recorded and readable; it is the nesting, the flame
 chart and the exclusive times that cannot be derived.
 
+## Threads (OpenMP)
+
+Compiled with OpenMP (`-fopenmp`), the module records inside parallel regions.
+Every thread writes its calls into its own lane, so `sp_begin` and `sp_end`
+take no lock; `sp_region` may be called from any thread.
+
+```fortran
+call sp_init("profile")
+solve = sp_region("solve")
+!$omp parallel
+!$omp do
+do cell = 1, n_cells
+   call sp_begin(solve)
+   call update(cell)
+   call sp_end(solve)
+end do
+!$omp end do
+!$omp end parallel
+call sp_finalize()
+```
+
+The trace keeps the thread of every call and a thread table: `main` for the
+thread that called `sp_init`, `thread N` for OpenMP thread N, or the name
+`sp_set_thread_name` gave it. After the import, `results.threads[rank]` lists
+them and each region's `thread_ids` say which thread ran each call, so load
+imbalance across threads shows up per region. A call nests only inside calls of
+its own thread.
+
+`sp_init`, `sp_flush`, `sp_reset`, `sp_finalize`, `sp_num_calls` and
+`sp_get_region_stats` read every thread's lane: call them outside parallel
+regions. Without OpenMP the OpenMP lines are `!$` comments and the module is
+the single-threaded code it always was, with one `main` thread in its table.
+
 ## The API
 
 | Call | Purpose |
@@ -208,6 +241,9 @@ chart and the exclusive times that cannot be derived.
 | `sp_flush()` | Write completed calls without stopping or discarding measurements. |
 | `sp_reset()` | Clear measurements while preserving handles and source metadata. |
 | `sp_finalize()` | Write `<prefix>_rank<NNNNN>.spt` and stop. |
+| `sp_set_thread_name(name)` | Name the calling thread in the thread table. |
+| `sp_thread_index()` | The calling thread's row in the thread table (from 0, as in the output), or -1. |
+| `sp_num_threads()` | Number of threads that recorded calls this session. |
 
 ### Session lifecycle
 
@@ -563,7 +599,7 @@ combined = merge_results(read_h5("python_only.h5"), load_traces("traces/"))
 | Trace file exists but is truncated | Output may have failed. Check status, fix the cause, and retry from the still-active session. |
 | Snapshot has fewer calls than `sp_num_calls` | Entry counts include open calls; snapshots and statistics include completed calls only. |
 | Reset reports open regions | Match every begin with an end, including on early returns, before resetting. |
-| Imported call graph raises `NestingError` | Check properly nested begin/end pairs and avoid simultaneous instrumentation from multiple OpenMP threads. |
+| Imported call graph raises `NestingError` | Check properly nested begin/end pairs on each thread. |
 | Import reports duplicate ranks | Use one trace per rank per run directory. Keep archived snapshots and previous runs elsewhere. |
 | f2py build cannot find Meson/Ninja | Activate the environment containing `scope-profiler[fortran]` so its tools are on `PATH`. |
 | f2py tries to wrap profiler types or kinds | Restrict wrappers with `only:` to the kernel routines called by Python. |
@@ -574,35 +610,48 @@ combined = merge_results(read_h5("python_only.h5"), load_traces("traces/"))
 
 ```
 char[8]   "SCOPEPRF"
-int32     format version (3)
+int32     format version (5)
 int32     rank
 int64     number of regions
+float64   cost of one begin/end pair, ns (-1: not measured)
+int32     number of threads
+per thread:
+    int32     length of the name in bytes
+    char[]    name
+    int64[5]  ident (OpenMP thread number), native id (-1), start (ns),
+              end (-1: running) and CPU time (-1: unknown)
 per region:
     int32     length of the name in bytes
     char[]    name
     int32     length of source file in bytes (0 if unknown)
     char[]    source file
     int32     source line (-1 if unknown)
+    int32     length of the tag in bytes (always 0 here)
+    char[]    tag
+    int64[8]  calls, total, minimum, maximum, first and last duration,
+              earliest start, latest end (ns)
+    float64[2] mean duration and sum of squared deviations
     int64     number of calls
-    int64[]   start timestamps, nanoseconds
+    int64[]   start timestamps, nanoseconds, sorted across threads
     int64[]   end timestamps, nanoseconds
     int32     1 if the calls reported work (sp_work), else 0
     float64[] work of each call, NaN if none (only when the flag is 1)
+    int32[]   thread table index of each call
 ```
 
-Native endianness; the reader detects and handles both. 16 bytes per recorded
-call, the same as the Python side, plus 8 for the regions that report work.
-
-The reader also accepts version-1 traces without source locations and
-version-2 traces without work.
+Native endianness; the reader detects and handles both. 20 bytes per recorded
+call, plus 8 for the regions that report work. The layout is the one the C API
+writes; the reader also accepts the older versions 1 to 4.
 
 ## Limitations
 
 - **No line-level profiling.** Regions are timed as a whole; see
   [Line-by-line profiling](/scope-profiler/guide/line-profiler/) for how to get line-level detail for native code.
-- **Not thread safe.** A region must be entered and left by the same thread.
-  OpenMP threads inside a region are fine — wrap the whole parallel construct
-  in one `sp_begin`/`sp_end` from the master thread.
+- **Threads need OpenMP.** Recording is thread safe for OpenMP threads (each
+  has its own lane, through `threadprivate`); a call must be entered and left
+  by the same thread. At most `SP_MAX_THREADS` (1024) threads per session;
+  calls from further threads return `SP_ERR_NO_MEMORY` and are not recorded.
+  The thread table has no CPU time and no end time for Fortran threads.
 - **No LIKWID counters.** Hardware counters are collected only by the Python
   API; a Fortran trace carries timings alone.
 - **Names are truncated** at `SP_MAX_NAME` (128) characters, including for

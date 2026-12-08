@@ -61,7 +61,7 @@ def test_supported_json_profile_remains_readable():
     assert region.tags == ("golden",)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_supported_native_traces_remain_readable(version, tmp_path):
     path = _decode_fixture(
         f"native-v{version}.spt.b64",
@@ -103,3 +103,21 @@ def test_native_v4_trace_carries_tag_statistics_and_overhead(tmp_path):
     assert loaded.num_calls == 5
     assert loaded.total_duration == pytest.approx(50e-9)
     assert loaded.tags == ("golden",)
+
+
+def test_native_v5_trace_carries_the_thread_table_and_thread_ids(tmp_path):
+    """Version 5: two threads, the second ran the middle call."""
+    path = _decode_fixture("native-v5.spt.b64", tmp_path / "native-v5.spt")
+
+    _, regions, metadata = read_trace_with_metadata(path)
+    region = regions["solve"]
+    threads = metadata["threads"]
+    assert threads["name"] == ["main", "worker"]
+    assert threads["ident"].tolist() == [1, 2]
+    assert threads["native_id"].tolist() == [100, 101]
+    assert threads["start_ns"].tolist() == [5, 8]
+    assert threads["end_ns"].tolist() == [-1, 60]
+    assert threads["cpu_ns"].tolist() == [-1, 30]
+    assert region.thread_ids.tolist() == [0, 1, 0]
+    assert not region.sampled
+    assert region.to_region().thread_ids.tolist() == [0, 1, 0]

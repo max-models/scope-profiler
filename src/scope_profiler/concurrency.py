@@ -755,7 +755,7 @@ class ThreadInfo:
         self.daemon = bool(daemon)
         self.start_time = float(start_ns) / 1e9
         self.end_time = None if int(end_ns) == UNKNOWN else float(end_ns) / 1e9
-        self.cpu_time = float(cpu_ns) / 1e9
+        self.cpu_time = None if int(cpu_ns) == UNKNOWN else float(cpu_ns) / 1e9
 
     @property
     def alive(self) -> bool:
@@ -770,9 +770,10 @@ class ThreadInfo:
         return self.end_time - self.start_time
 
     def __repr__(self) -> str:
+        cpu = "unknown" if self.cpu_time is None else f"{self.cpu_time:.6f}s"
         return (
             f"ThreadInfo(rank={self.rank}, index={self.index}, name={self.name!r}, "
-            f"cpu_time={self.cpu_time:.6f}s, alive={self.alive})"
+            f"cpu_time={cpu}, alive={self.alive})"
         )
 
 

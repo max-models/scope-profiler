@@ -22,6 +22,17 @@
   versions 1 to 3 stay readable. HDF5 files gain an optional `call_counts` column for regions
   that kept fewer events than calls, and the C HDF5 output stores region tags.
 
+- Thread-safe native profiling, for regions inside OpenMP loops and on any thread: the C and
+  C++ APIs record every thread into its own lane without a lock (pthreads, `std::thread`,
+  OpenMP), and the Fortran module does the same for OpenMP threads (`threadprivate` lanes, a
+  critical section only for registration). Trace format version 5 and the C HDF5 output carry
+  a thread table and the thread of each call, which the import turns into
+  `results.threads` and the regions' `thread_ids`, so load imbalance across threads shows per
+  region. New calls: `sp_set_thread_name`, `sp_thread_index` (C and Fortran),
+  `sp_profiler_num_threads` and `sp_num_threads`. Pauses are per thread, the line sampler
+  samples every thread, and the Fortran module now writes the exact statistics of each region.
+  `ThreadInfo.cpu_time` is None where the CPU time is unknown.
+
 - `current_timings` also returns each region's `exclusive` time (its own, without the regions
   called inside it), so a live view can stack the regions into a breakdown of each step. In
   `aggregation_mode` it comes from the running aggregates at a constant cost per read;

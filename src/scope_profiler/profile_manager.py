@@ -1642,7 +1642,7 @@ class ProfileManager:
         merged = dict(snapshot)
         metadata = {}
         for path in find_traces(traces):
-            ranks, _ = read_native_ranks(path)
+            ranks, _, _ = read_native_ranks(path)
             for name, region in ranks.get(config._rank, {}).items():
                 if name in merged:
                     raise ValueError(

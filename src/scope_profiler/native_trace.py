@@ -23,12 +23,21 @@ input mix freely in one import.
 Trace layout, little- or big-endian, as written by ``sp_finalize``::
 
     char[8]   "SCOPEPRF"
-    int32     format version (1 to 4)
+    int32     format version (1 to 5)
     int32     rank
     int64     number of regions
-    - version 4 only -
+    - version 4 and later -
     float64   cost of one begin/end pair, ns (negative if unknown)
-    - end version 4 only -
+    - end version 4 and later -
+    - version 5 only -
+    int32     number of threads that recorded calls
+    per thread:
+        int32     length of the name in bytes
+        char[]    name
+        int64[5]  ident, native id, start, end and CPU time (ns; the start
+                  and end are timestamps, -1 for an end or CPU time that is
+                  unknown)
+    - end version 5 only -
     per region:
         int32     length of the name in bytes
         char[]    name
@@ -36,13 +45,13 @@ Trace layout, little- or big-endian, as written by ``sp_finalize``::
         int32     length of the source file path in bytes (0 if unknown)
         char[]    source file path
         int32     source line (-1 if unknown)
-        - version 4 only -
+        - version 4 and later -
         int32     length of the tag in bytes (0 if none)
         char[]    tag
         int64[8]  completed calls, total, minimum, maximum, first, last
                   (durations, ns), earliest start, latest end (ns)
         float64[2] mean duration and sum of squared deviations
-        - end version 4 only -
+        - end version 4 and later -
         int64     number of events (fewer than the calls when sampled)
         int64[]   start timestamps, nanoseconds
         int64[]   end timestamps, nanoseconds
@@ -51,6 +60,9 @@ Trace layout, little- or big-endian, as written by ``sp_finalize``::
         float64[] work of each call, NaN for a call that reported none
                   (only when the flag is 1)
         - end version 3 and later -
+        - version 5 only -
+        int32[]   index into the thread table of the thread each event ran on
+        - end version 5 only -
 
 Version 1 is what the Fortran API writes, and what older C releases wrote: no
 per-region source location. Version 2 added one via ``sp_region_at()``.
@@ -59,8 +71,12 @@ becomes the ``work`` metadata of the call (time per unit of work in
 ``inspect`` and ``diff``). Version 4 (the current C API) adds a tag and the
 exact call statistics of each region, so a region that kept only some of its
 calls as events (``sp_profiler_set_region_sampling()``) still reports every
-call, and the profiler's own cost per call. Every version is readable, per
-file, so a mixed C/Fortran run merges normally.
+call, and the profiler's own cost per call. Version 5 (the current C and
+Fortran APIs) adds the threads that recorded calls and the thread each event
+ran on, which become :attr:`~scope_profiler.results.ProfilingResults.threads`
+and the regions' ``thread_ids``. Events are sorted by start time across
+threads. Every version is readable, per file, so a mixed C/Fortran run merges
+normally.
 
 The timestamps come from the same clock as :func:`time.perf_counter_ns`, so
 Fortran and Python regions from one process tree share a timeline.
@@ -126,14 +142,15 @@ def c_include_dir() -> Path:
 MAGIC = b"SCOPEPRF"
 """First eight bytes of every trace file."""
 
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 """Newest layout this module writes metadata for; ``sp_finalize`` writes the
 same number. Version 1 (older releases) has no per-region source location;
 version 2 adds one; version 3 adds the work of each call; version 4 adds tags,
-exact call statistics and the profiler's own cost per call. All are readable -
-see :func:`read_trace`."""
+exact call statistics and the profiler's own cost per call; version 5 adds the
+thread table and the thread of each event. All are readable - see
+:func:`read_trace`."""
 
-KNOWN_FORMAT_VERSIONS = (1, 2, 3, 4)
+KNOWN_FORMAT_VERSIONS = (1, 2, 3, 4, 5)
 """Trace format versions this reader accepts."""
 
 TRACE_SUFFIX = ".spt"
@@ -177,6 +194,7 @@ class _RegionTrace:
         "start_times",
         "stats",
         "tag",
+        "thread_ids",
         "work",
     )
 
@@ -189,6 +207,7 @@ class _RegionTrace:
         tag: str | None = None,
         stats: dict | None = None,
         work: np.ndarray | None = None,
+        thread_ids: np.ndarray | None = None,
     ):
         self.start_times = start_times
         self.end_times = end_times
@@ -197,6 +216,7 @@ class _RegionTrace:
         self.tag = tag
         self.stats = stats
         self.work = work
+        self.thread_ids = thread_ids
 
     @property
     def sampled(self) -> bool:
@@ -228,6 +248,7 @@ class _RegionTrace:
             tags=(self.tag,) if self.tag else (),
             aggregate=aggregate,
             event_metadata=self.event_metadata,
+            thread_ids=self.thread_ids,
         )
 
     @property
@@ -267,6 +288,33 @@ def _byte_order(buffer: bytes, path) -> tuple[str, int]:
     )
 
 
+def _read_thread_table(buffer: bytes, offset: int, i4, i8) -> tuple[dict, int]:
+    """Parse a version-5 thread table, returning its columns and the new offset."""
+    (count,) = np.frombuffer(buffer, dtype=i4, count=1, offset=offset)
+    offset += 4
+    names = []
+    rows = []
+    for _ in range(int(count)):
+        (name_len,) = np.frombuffer(buffer, dtype=i4, count=1, offset=offset)
+        offset += 4
+        names.append(buffer[offset : offset + int(name_len)].decode("utf-8"))
+        offset += int(name_len)
+        rows.append(np.frombuffer(buffer, dtype=i8, count=5, offset=offset))
+        offset += 40
+    values = np.array(rows, dtype=np.int64).reshape(-1, 5)
+    columns = {
+        "index": np.arange(len(names), dtype=np.int64),
+        "name": names,
+        "ident": values[:, 0],
+        "native_id": values[:, 1],
+        "daemon": np.zeros(len(names), dtype=np.int8),
+        "start_ns": values[:, 2],
+        "end_ns": values[:, 3],
+        "cpu_ns": values[:, 4],
+    }
+    return columns, offset
+
+
 def read_trace_with_metadata(path) -> tuple:
     """Read one rank's trace file, with the run-wide values it stores.
 
@@ -280,7 +328,9 @@ def read_trace_with_metadata(path) -> tuple:
     tuple
         ``(rank, regions, metadata)``: as :func:`read_trace`, plus a dict that
         holds ``profiler_overhead_ns`` (the measured cost of one begin/end
-        pair) when the trace recorded it.
+        pair) when the trace recorded it, and ``threads`` (the thread table
+        as columns, see :func:`~scope_profiler.concurrency.lane_tables_from_columns`,
+        with absolute timestamps) for a version-5 trace.
 
     Raises
     ------
@@ -317,6 +367,11 @@ def read_trace_with_metadata(path) -> tuple:
         offset += 8
         if float(overhead) >= 0:
             metadata["profiler_overhead_ns"] = float(overhead)
+    if version >= 5:
+        try:
+            metadata["threads"], offset = _read_thread_table(buffer, offset, i4, i8)
+        except ValueError as exc:
+            raise TraceFormatError(f"{path}: truncated trace file ({exc})") from exc
 
     regions = {}
     for _ in range(int(num_regions)):
@@ -384,6 +439,10 @@ def read_trace_with_metadata(path) -> tuple:
                 if int(has_work):
                     work = np.frombuffer(buffer, dtype=f8, count=count, offset=offset)
                     offset += 8 * count
+            thread_ids = None
+            if version >= 5:
+                thread_ids = np.frombuffer(buffer, dtype=i4, count=count, offset=offset)
+                offset += 4 * count
         except ValueError as exc:
             raise TraceFormatError(f"{path}: truncated trace file ({exc})") from exc
 
@@ -397,6 +456,9 @@ def read_trace_with_metadata(path) -> tuple:
             tag=tag,
             stats=stats,
             work=None if work is None else np.array(work, dtype=np.float64),
+            thread_ids=None
+            if thread_ids is None
+            else np.array(thread_ids, dtype=np.int64),
         )
 
     if offset != len(buffer):
@@ -480,6 +542,50 @@ def find_traces(inputs) -> list:
     return sorted(set(found))
 
 
+def thread_columns(threads, origin_ns: int = 0) -> dict:
+    """Turn :class:`~scope_profiler.concurrency.ThreadInfo` rows back into columns.
+
+    The inverse of :func:`~scope_profiler.concurrency.lane_tables_from_columns`
+    for the thread table: timestamps come back as integer nanoseconds, shifted
+    by ``origin_ns``, and unknown values as
+    :data:`~scope_profiler.concurrency.UNKNOWN`.
+
+    Parameters
+    ----------
+    threads : list of ThreadInfo
+        One rank's threads.
+    origin_ns : int, optional
+        Added to the start and end times, which the rows hold relative to the
+        start of their run.
+
+    Returns
+    -------
+    dict
+        ``index``, ``name``, ``ident``, ``native_id``, ``daemon``,
+        ``start_ns``, ``end_ns`` and ``cpu_ns`` columns.
+    """
+    from scope_profiler.concurrency import UNKNOWN
+
+    def ns(seconds, shift):
+        return UNKNOWN if seconds is None else round(seconds * 1e9) + shift
+
+    return {
+        "index": np.array([t.index for t in threads], dtype=np.int64),
+        "name": [t.name for t in threads],
+        "ident": np.array([t.ident for t in threads], dtype=np.int64),
+        "native_id": np.array([t.native_id for t in threads], dtype=np.int64),
+        "daemon": np.array([t.daemon for t in threads], dtype=np.int8),
+        "start_ns": np.array(
+            [ns(t.start_time, origin_ns) for t in threads],
+            dtype=np.int64,
+        ),
+        "end_ns": np.array(
+            [ns(t.end_time, origin_ns) for t in threads], dtype=np.int64
+        ),
+        "cpu_ns": np.array([ns(t.cpu_time, 0) for t in threads], dtype=np.int64),
+    }
+
+
 def read_native_h5(path) -> tuple:
     """Read the per-rank HDF5 profile an ``SP_USE_HDF5`` C build writes.
 
@@ -497,9 +603,10 @@ def read_native_h5(path) -> tuple:
     Returns
     -------
     tuple
-        ``(ranks, metadata)``, where ``ranks`` maps a rank to its
-        ``{region name: Region}`` and ``metadata`` is the run metadata stored
-        in the file.
+        ``(ranks, metadata, threads)``, where ``ranks`` maps a rank to its
+        ``{region name: Region}``, ``metadata`` is the run metadata stored
+        in the file and ``threads`` maps a rank to its thread table, as
+        columns with absolute timestamps.
     """
     from scope_profiler.h5reader import read_h5
 
@@ -508,7 +615,12 @@ def read_native_h5(path) -> tuple:
     for region in results.get_regions():
         for rank, data in region.regions.items():
             ranks.setdefault(int(rank), {})[region.name] = data
-    return ranks, dict(results.metadata)
+    origin = int(results.metadata.get("start_time_ns", 0))
+    threads = {
+        int(rank): thread_columns(rows, origin)
+        for rank, rows in results.threads.items()
+    }
+    return ranks, dict(results.metadata), threads
 
 
 def read_native_ranks(path) -> tuple:
@@ -528,22 +640,29 @@ def read_native_ranks(path) -> tuple:
     Returns
     -------
     tuple
-        ``(ranks, metadata)``, where ``ranks`` maps a rank to its
-        ``{region name: Region}``. A ``.spt`` trace contributes exactly one
-        rank and the few values it stores (see
-        :func:`read_trace_with_metadata`); an ``.h5`` file contributes every
-        rank it holds (one, as ``sp_finalize()`` writes it) and the metadata
-        it stores.
+        ``(ranks, metadata, threads)``, where ``ranks`` maps a rank to its
+        ``{region name: Region}`` and ``threads`` a rank to its thread table
+        (columns with absolute timestamps; absent for a rank that recorded
+        none). A ``.spt`` trace contributes exactly one rank and the few
+        values it stores (see :func:`read_trace_with_metadata`); an ``.h5``
+        file contributes every rank it holds (one, as ``sp_finalize()``
+        writes it) and the metadata it stores.
     """
     if Path(path).suffix == HDF5_SUFFIX:
         return read_native_h5(path)
 
     rank, regions, metadata = read_trace_with_metadata(path)
-    return {
-        rank: {
-            name: region_trace.to_region() for name, region_trace in regions.items()
+    table = metadata.pop("threads", None)
+    threads = {rank: table} if table is not None and len(table["index"]) else {}
+    return (
+        {
+            rank: {
+                name: region_trace.to_region() for name, region_trace in regions.items()
+            },
         },
-    }, metadata
+        metadata,
+        threads,
+    )
 
 
 def load_traces(inputs, label: str | None = None):
@@ -571,10 +690,12 @@ def load_traces(inputs, label: str | None = None):
     TraceFormatError
         If two files claim the same rank.
     """
+    from scope_profiler.concurrency import UNKNOWN, lane_tables_from_columns
     from scope_profiler.mpi_region import MPIRegion
     from scope_profiler.results import ProfilingResults
 
     paths = find_traces(inputs)
+    tables: dict = {}
 
     per_region: dict = {}
     seen_ranks: dict = {}
@@ -585,7 +706,8 @@ def load_traces(inputs, label: str | None = None):
     metadata_rank: int | None = None
     earliest = None
     for path in paths:
-        ranks, metadata = read_native_ranks(path)
+        ranks, metadata, threads = read_native_ranks(path)
+        tables.update(threads)
         for rank, regions in sorted(ranks.items()):
             if rank in seen_ranks:
                 raise TraceFormatError(
@@ -603,6 +725,14 @@ def load_traces(inputs, label: str | None = None):
                     first = int(starts[0])
                     earliest = first if earliest is None else min(earliest, first)
 
+    for table in tables.values():
+        # A thread starts before its first call, and the main thread when the
+        # profiler was created: the origin is the earliest of all of them.
+        starts = table["start_ns"][table["start_ns"] != UNKNOWN]
+        if starts.size:
+            first = int(starts.min())
+            earliest = first if earliest is None else min(earliest, first)
+
     metadata = dict(file_metadata)
     metadata.update({"source": "native", "trace_format_version": FORMAT_VERSION})
     if earliest is not None:
@@ -610,6 +740,15 @@ def load_traces(inputs, label: str | None = None):
         metadata["start_time_ns"] = earliest
     if label is not None:
         metadata["label"] = label
+
+    origin = 0 if earliest is None else earliest
+    thread_rows = {}
+    for rank, table in tables.items():
+        shifted = dict(table)
+        for column in ("start_ns", "end_ns"):
+            values = np.asarray(table[column], dtype=np.int64)
+            shifted[column] = np.where(values == UNKNOWN, UNKNOWN, values - origin)
+        thread_rows[rank] = lane_tables_from_columns(rank, {"threads": shifted})[0]
 
     return ProfilingResults(
         {
@@ -619,6 +758,7 @@ def load_traces(inputs, label: str | None = None):
         metadata=metadata,
         num_ranks=len(seen_ranks),
         file_path=label or "native_trace",
+        threads=thread_rows,
     )
 
 
@@ -655,9 +795,14 @@ def write_results(results, output_path):
     metadata_by_rank: dict = {}
     for region in results.get_regions():
         for rank, data in region.regions.items():
+            # Position 5 is the thread column (see RankPayload.regions).
             by_rank.setdefault(rank, {})[region.name] = (
                 data.start_times_ns,
                 data.end_times_ns,
+                None,
+                None,
+                None,
+                data.thread_ids,
             )
             if data.tags:
                 tags_by_rank.setdefault(rank, {})[region.name] = tuple(data.tags)
@@ -696,6 +841,9 @@ def write_results(results, output_path):
                     tags=tags_by_rank.get(rank),
                     call_stats=call_stats_by_rank.get(rank),
                     event_metadata=metadata_by_rank.get(rank),
+                    lanes={"threads": thread_columns(results.threads[rank])}
+                    if results.threads.get(rank)
+                    else None,
                 ),
             )
     return output_path
