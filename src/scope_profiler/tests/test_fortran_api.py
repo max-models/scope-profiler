@@ -948,10 +948,13 @@ program allocation_errors
    if (code /= SP_ERR_NO_MEMORY .or. len_trim(message) == 0) stop 1
    if (sp_is_active()) stop 2
    call sp_init('trace')
-   call fail_next_allocation()
-   id = sp_region('r', stat=code)
-   if (code /= SP_ERR_NO_MEMORY .or. id /= 0) stop 3
    id = sp_region('r')
+   ! The thread's record table grows on its first call of a region.
+   call fail_next_allocation()
+   call sp_begin(id, stat=code)
+   if (code /= SP_ERR_NO_MEMORY) stop 3
+   call sp_end(id, stat=code)
+   if (code /= SP_ERR_UNMATCHED_END) stop 3
    call fail_next_allocation()
    other = sp_region('r', file='r.f90', line=20, stat=code)
    if (code /= SP_ERR_NO_MEMORY .or. other /= 0) stop 4

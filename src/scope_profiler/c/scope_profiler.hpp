@@ -187,8 +187,9 @@ inline void likwid_thread_init() noexcept
 #endif
 }
 
-/* Stop recording every region of a profiler for this object's lifetime -
- * sp_profiler_pause()/sp_profiler_resume() as a scope. For a hot loop whose
+/* Stop recording every region of a profiler on this thread for this object's
+ * lifetime - sp_profiler_pause()/sp_profiler_resume() as a scope. Other
+ * threads keep recording. For a hot loop whose
  * regions (its own, or those of library code it calls) should not be timed:
  *
  *     {
@@ -235,10 +236,11 @@ private:
 namespace detail {
 
 /* The region handle one SP_PROFILE_SCOPE* call site resolved, kept in a
- * function-local static so the name is looked up once per profiler rather
- * than on every pass: the lookup compares the name against every registered
- * region, which cost ~90 ns per scope with 50 regions. Zero-initialized, so
- * it needs no guard. Re-resolved when the profiler is replaced (a new id) or
+ * function-local thread_local so the name is looked up once per profiler
+ * and thread rather than on every pass: the lookup takes the profiler's lock
+ * and compares the name against every registered region, which cost ~90 ns
+ * per scope with 50 regions. One per thread, so threads never race on it;
+ * zero-initialized, so it needs no guard. Re-resolved when the profiler is replaced (a new id) or
  * the name pointer changes. */
 struct Site {
     uint64_t profiler_id;
@@ -355,10 +357,10 @@ private:
 #endif
 #define SP_DETAIL_AT_LEVEL(level, statement) SP_DETAIL_AT_LEVEL_##level(statement)
 
-/* One scope with a cached handle: a function-local static site and the
+/* One scope with a cached handle: a function-local, per-thread site and the
  * object timing the enclosing block. */
 #define SP_DETAIL_SCOPE(profiler, tag, name) \
-    static ::sp::detail::Site SP_DETAIL_JOIN(sp_profile_site_, __LINE__); \
+    static thread_local ::sp::detail::Site SP_DETAIL_JOIN(sp_profile_site_, __LINE__); \
     ::sp::ProfileScope SP_DETAIL_JOIN(sp_profile_scope_, __LINE__)( \
         SP_DETAIL_JOIN(sp_profile_site_, __LINE__), (profiler), (name), (tag), \
         __FILE__, __LINE__)

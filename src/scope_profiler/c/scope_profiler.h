@@ -58,6 +58,19 @@
  * Timestamps come from the same OS clock CPython's `time.perf_counter_ns()`
  * uses, so regions recorded here share an epoch with regions recorded by the
  * Python API in the same process, and land on one timeline.
+ *
+ * Threads. Any number of threads (pthreads, OpenMP, std::thread) may record
+ * into one profiler at once. Each thread records into its own lane, with no
+ * lock on the way in or out of a region, and the output keeps which thread
+ * made every call: the readers show a thread table and per-thread time, and
+ * reconstruct each thread's call stack separately. A region's statistics are
+ * over all its threads. Register regions from any thread; a handle is valid
+ * on every thread. Pauses (sp_profiler_pause()) and the cross-region stack
+ * of sp_profiler_end_last()/sp_profiler_work() are per thread; tags, enabled
+ * states and sampling rates are shared. Write and reset only while no other
+ * thread is inside a region - sp_profiler_flush(), sp_profiler_finalize()
+ * and sp_profiler_reset() read every thread's data - e.g. after an OpenMP
+ * parallel region, or once the workers are joined. Link with -pthread.
  */
 #ifndef SCOPE_PROFILER_H
 #define SCOPE_PROFILER_H
@@ -73,8 +86,9 @@ extern "C" {
  * work of each call (sp_work()), version 4 per-region tags and exact call
  * statistics (so a region can keep fewer timeline events than it had calls,
  * see sp_profiler_set_region_sampling()) and the measured cost of one
- * begin/end pair. Readers accept every earlier version. */
-#define SP_FORMAT_VERSION 4
+ * begin/end pair, version 5 the thread table and the thread of every call.
+ * Readers accept every earlier version. */
+#define SP_FORMAT_VERSION 5
 
 /* Returned by sp_region()/sp_region_at() when profiling is not running.
  * sp_begin/sp_end ignore it, so unprofiled builds need no conditionals at the
@@ -118,6 +132,7 @@ typedef struct {
     sp_profiler *profiler;
     int region;
     int64_t slot;  /* internal; -1 marks a scope with nothing left to end */
+    void *lane;    /* internal: the thread that opened it */
 } sp_scope;
 
 /* ---------------------------------------------------------------------- */
@@ -349,17 +364,31 @@ int sp_profiler_set_region_enabled(sp_profiler *profiler, int region, int enable
 /* Whether a region currently records (its own state, ignoring pauses). */
 int sp_profiler_region_enabled(const sp_profiler *profiler, int region);
 
-/* Stop recording every region until the matching sp_profiler_resume(), for
- * the dynamic extent of a hot loop - including regions inside library code
- * it calls, which need no change. Pauses nest: recording resumes when every
- * pause has been resumed. Calls opened before the pause finish and are
- * timed normally; calls opened during it record nothing, even if they end
- * after it. */
+/* Stop recording every region on the calling thread until the matching
+ * sp_profiler_resume(), for the dynamic extent of a hot loop - including
+ * regions inside library code it calls, which need no change. Other threads
+ * keep recording: a pause belongs to the code that took it. Pauses nest:
+ * recording resumes when every pause has been resumed. Calls opened before
+ * the pause finish and are timed normally; calls opened during it record
+ * nothing, even if they end after it. */
 void sp_profiler_pause(sp_profiler *profiler);
 void sp_profiler_resume(sp_profiler *profiler);
 
-/* Whether the profiler is inside at least one sp_profiler_pause(). */
+/* Whether the calling thread is inside at least one sp_profiler_pause(). */
 int sp_profiler_is_paused(const sp_profiler *profiler);
+
+/* Name the calling thread in the thread table, e.g. "io" or "worker 3".
+ * Threads are otherwise called "main" and "thread <index>". Returns SP_OK,
+ * SP_ERR_INACTIVE for a NULL or inactive profiler or a NULL name, or
+ * SP_ERR_NO_MEMORY. Names are cut at 63 bytes. */
+int sp_profiler_set_thread_name(sp_profiler *profiler, const char *name);
+
+/* The calling thread's row in the thread table, giving it one if it has
+ * none yet; -1 for a NULL or inactive profiler, or when no row can be made. */
+int sp_profiler_thread_index(sp_profiler *profiler);
+
+/* How many threads have used the profiler. */
+int sp_profiler_num_threads(const sp_profiler *profiler);
 
 /* How many of a region's calls keep their start/end timestamps in the
  * timeline: every one (keep_every = 1, the default), the first and then one
@@ -446,6 +475,11 @@ int sp_set_region_sampling(int region, int64_t keep_every);
 void sp_pause(void);
 void sp_resume(void);
 
+/* sp_profiler_set_thread_name() and sp_profiler_thread_index() against the
+ * default context. */
+int sp_set_thread_name(const char *name);
+int sp_thread_index(void);
+
 /* Number of times a region was entered. Readable after sp_finalize(). */
 int64_t sp_num_calls(int region);
 
@@ -490,8 +524,11 @@ sp_profiler *sp_default_profiler(void);
  * file:line afterwards, which needs the program built with -g.
  *
  * It is statistical: a region needs a few hundred samples for stable line
- * numbers, and time spent outside every region is not recorded. One thread
- * per process is supported. Available on Linux and macOS (x86-64, arm64);
+ * numbers, and time spent outside every region is not recorded. The timer
+ * counts the CPU time of the whole process and interrupts whichever thread
+ * is running, so a sample is attributed to that thread's innermost region;
+ * busy threads are sampled in proportion to the CPU they use. Available on
+ * Linux and macOS (x86-64, arm64);
  * elsewhere, or with SP_NO_SAMPLING defined, SP_ERR_UNSUPPORTED is returned.
  * Setting SCOPE_PROFILER_SAMPLE_HZ makes sp_init() start sampling itself.
  *

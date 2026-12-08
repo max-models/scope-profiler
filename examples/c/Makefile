@@ -68,7 +68,7 @@ standalone: $(BUILD_DIR)/standalone
 
 $(BUILD_DIR)/standalone: standalone.c $(BUILD_DIR)/kernels.o $(BUILD_DIR)/scope_profiler.o
 	$(CC) $(CFLAGS) $(INCLUDES) standalone.c $(BUILD_DIR)/kernels.o \
-		$(BUILD_DIR)/scope_profiler.o -lm $(LDLIBS) -o $@
+		$(BUILD_DIR)/scope_profiler.o -lm -pthread $(LDLIBS) -o $@
 
 # import-native reads both formats, and merges the ranks of an MPI run either
 # way, so the same rule serves an SP_HDF5=1 build - there it is a rename of
@@ -84,7 +84,7 @@ run-standalone: standalone
 mixed: $(BUILD_DIR)/libkernels.so
 
 $(BUILD_DIR)/libkernels.so: kernels.c $(SP_SOURCE) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(INCLUDES) -fPIC -shared kernels.c $(SP_SOURCE) -lm $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -fPIC -shared kernels.c $(SP_SOURCE) -lm -pthread $(LDLIBS) -o $@
 
 run-mixed: mixed
 	$(PYTHON) run_mixed.py $(BUILD_DIR)/libkernels.so

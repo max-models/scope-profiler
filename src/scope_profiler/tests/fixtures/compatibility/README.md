@@ -18,4 +18,7 @@ it, and the tag `golden` where supported.
 `native-v3.spt` adds the work of each call (2, none, 4), and `native-v4.spt`
 what version 4 stores: the measured cost of one
 begin/end pair (25.5 ns) and, for `solve`, its exact statistics for five
-calls (total 50 ns) of which timeline sampling kept the three events above.
+calls (total 50 ns) of which timeline sampling kept the three events above. `native-v5.spt` adds the thread table, `main` (ident 1, native id 100,
+started at 5 ns, still running, CPU time unknown) and `worker` (ident 2, native
+id 101, from 8 to 60 ns, 30 ns of CPU time), and the thread of each event
+(`main`, `worker`, `main`), with the statistics of the three calls.

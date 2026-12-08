@@ -485,6 +485,41 @@ if (sp_profiler_last_error(p) != SP_OK) {
 `sp_profiler_flush()` write (or wrote), so callers do not need to reconstruct
 `<prefix>_rank<NNNNN>.h5` — or `.spt` — themselves.
 
+## Threads
+
+Regions can be recorded from any number of threads at once: pthreads,
+`std::thread`, OpenMP. Each thread records into its own lane, so `sp_begin`
+and `sp_end` take no lock and cost the same as on one thread; registering a
+region (`sp_region`, or the first pass through a C++ scope macro) takes a
+mutex. Link with `-pthread`.
+
+```c
+sp_init("profile", rank);
+int solve = sp_region("solve");
+#pragma omp parallel for
+for (int cell = 0; cell < n_cells; ++cell) {
+    sp_begin(solve);
+    update(cell);
+    sp_end(solve);
+}
+sp_finalize();
+```
+
+The output carries the thread of every call and a thread table: the name
+(`main` for the process's main thread, `thread N` for the others, or what
+`sp_set_thread_name("solver")` set), the thread's ids, when it started and
+ended, and its CPU time. After the import, `results.threads[rank]` lists them
+and each region's `thread_ids` say which thread ran each call, so per-thread
+load imbalance inside a parallel loop shows up per region; the call graph is
+built per thread. `sp_thread_index()` gives the calling thread's row.
+
+A call is entered and left on the same thread; an `sp_scope` token refuses to be
+ended from another thread (`SP_ERR_UNMATCHED_END`). Pauses (`sp_pause`,
+`sp::Pause`) are per thread. Region switches, tags and sampling rates are
+shared: set them, and call `sp_reset`, `sp_flush` and `sp_finalize`, while no
+other thread is recording. A thread that exits keeps its calls; at most
+`SP_MAX_THREADS` (1024) threads per profiler are recorded.
+
 ## Output format
 
 `sp_finalize()` writes one file per rank, in one of two formats.
@@ -504,7 +539,7 @@ library a dependency. Define `SP_USE_HDF5` and link `libhdf5`:
 
 ```bash
 cc -std=c99 -O2 -DSP_USE_HDF5 -c scope_profiler.c $(pkg-config --cflags hdf5)
-cc -O2 main.o scope_profiler.o $(pkg-config --libs hdf5) -o simulation
+cc -O2 -pthread main.o scope_profiler.o $(pkg-config --libs hdf5) -o simulation
 ```
 
 or, under CMake, `-DSCOPE_PROFILER_ENABLE_HDF5=ON`, which puts the definition
@@ -658,14 +693,14 @@ clock. `sp_now_ns()` always reads the OS clock.
 This is the `.spt` fallback format; a build with HDF5 writes the schema
 described in [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) instead. Compatible with the Fortran
 API's; see [Profiling Fortran code](/scope-profiler/guide/fortran/) for the shared layout.
-16 bytes per recorded call, the same as the Python side. The C API writes
-format version 4, the Fortran API version 3: version 2 added an optional source
+20 bytes per recorded call. The C and Fortran APIs write format version 5:
+version 2 added an optional source
 file and line per region (empty when a region was registered with
 `sp_region()` rather than `sp_region_at()`), version 3 the work of each call
 (`sp_work()`), 8 more bytes per call for the regions that report it, version 4
 each region's tag and exact statistics (96 bytes per region, so a sampled
-region reports every call) and the profiler's cost per begin/end pair.
-Version-1 traces have no source fields. Every version remains readable from the same trace directory, so a
+region reports every call) and the profiler's cost per begin/end pair, version
+5 the thread table and the thread of each call (4 bytes per call). Version-1 traces have no source fields. Every version remains readable from the same trace directory, so a
 mixed C/Fortran run still merges into one profile.
 
 ## Line-level sampling
@@ -701,8 +736,8 @@ and the timer's effective rate can be below the one requested (macOS delivers
 fewer ticks than asked for), which is why shares are shown rather than
 seconds. With optimisation, inlined and reordered code can make lines look
 surprising; `-O0 -g` gives the most literal picture.
-Only one thread per process is sampled, and time outside every region is not
-recorded. Available on Linux and macOS (x86-64 and arm64); with
+Every thread is sampled, each sample going to the interrupted thread's
+innermost region; time outside every region is not recorded. Available on Linux and macOS (x86-64 and arm64); with
 `SP_NO_SAMPLING` defined, or elsewhere, `sp_start_sampling()` returns
 `SP_ERR_UNSUPPORTED`.
 
@@ -710,9 +745,9 @@ recorded. Available on Linux and macOS (x86-64 and arm64); with
 
 - **No line-level profiling.** Regions are timed as a whole; see
   [Line-by-line profiling](/scope-profiler/guide/line-profiler/) for how to get line-level detail for native code.
-- **Not thread safe.** A region must be entered and left by the same thread.
-  OpenMP threads inside a region are fine — wrap the whole parallel construct
-  in one `sp_begin`/`sp_end` from the master thread.
+- **One thread per call.** A call must be entered and left by the same
+  thread, and the switches (region enable, tags, sampling) and
+  `sp_reset`/`sp_flush`/`sp_finalize` must not race with recording threads.
 - **Counter storage is owned by LIKWID.** Native C++ scopes write the ordinary
   timing output and LIKWID writes its marker output; neither native format
   carries counters.

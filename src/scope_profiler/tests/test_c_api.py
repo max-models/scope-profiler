@@ -82,6 +82,7 @@ def build(tmp_path: Path, program: str, name: str = "prog", extra=()) -> Path:
             str(source),
             str(SOURCE),
             "-lm",
+            "-pthread",
             "-o",
             str(executable),
             *extra,

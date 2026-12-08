@@ -24,6 +24,10 @@ target_include_directories(scope_profiler_native PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/scope_profiler/c>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/scope-profiler>
 )
+# Every thread records into its own lane; the registry takes a mutex.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(scope_profiler_native PUBLIC Threads::Threads)
 
 add_library(scope_profiler_cpp INTERFACE)
 add_library(scope-profiler::cpp ALIAS scope_profiler_cpp)
@@ -36,6 +40,7 @@ add_library(scope-profiler::header-only ALIAS scope_profiler_header_only)
 set_target_properties(scope_profiler_header_only PROPERTIES EXPORT_NAME header-only)
 target_compile_features(scope_profiler_header_only INTERFACE cxx_std_17)
 target_compile_definitions(scope_profiler_header_only INTERFACE SP_HEADER_ONLY)
+target_link_libraries(scope_profiler_header_only INTERFACE Threads::Threads)
 target_include_directories(scope_profiler_header_only INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/scope_profiler/c>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/scope-profiler>

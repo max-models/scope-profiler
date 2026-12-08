@@ -12,12 +12,22 @@
  * files keep reading exactly as before:
  *
  *     char[8]   "SCOPEPRF"
- *     int32     format version (1 to 4)
+ *     int32     format version (1 to 5)
  *     int32     rank
  *     int64     number of regions
- *     - version 4 only -
+ *     - version 4 and later -
  *     float64   cost of one begin/end pair, ns (negative if unknown)
- *     - end version 4 only -
+ *     - end version 4 and later -
+ *     - version 5 only -
+ *     int32     number of threads, then per thread, in index order:
+ *         int32     length of the name in bytes
+ *         char[]    name
+ *         int64     ident (pthread_self(), or the OpenMP thread number)
+ *         int64     OS thread id (0 if unknown)
+ *         int64     first use, ns (on sp_now_ns()'s clock)
+ *         int64     exit, ns (-1 if the thread had not exited)
+ *         int64     CPU time, ns (-1 if unknown)
+ *     - end version 5 only -
  *     per region:
  *         int32     length of the name in bytes
  *         char[]    name
@@ -25,13 +35,13 @@
  *         int32     length of the source file path in bytes (0 if unknown)
  *         char[]    source file path
  *         int32     source line (-1 if unknown)
- *         - version 4 only -
+ *         - version 4 and later -
  *         int32     length of the tag in bytes (0 if none)
  *         char[]    tag
  *         int64[8]  completed calls, total, minimum, maximum, first, last
  *                   (durations, ns), earliest start, latest end (ns)
  *         float64[2] mean duration and sum of squared deviations (ns, ns^2)
- *         - end version 4 only -
+ *         - end version 4 and later -
  *         int64     number of events, at most the number of calls (fewer
  *                   when sampling kept only some)
  *         int64[]   start timestamps, nanoseconds
@@ -41,6 +51,20 @@
  *         float64[] work of each kept call, NaN for one that reported none
  *                   (only when the flag is 1)
  *         - end version 3 and later -
+ *         - version 5 only -
+ *         int32[]   index of the thread that made each kept call
+ *         - end version 5 only -
+ *
+ * Events are in order of their start time, across threads.
+ *
+ * Threads. Every thread records into a lane of its own: its open calls, its
+ * buffers and its statistics, which no other thread touches, so recording
+ * takes no lock. What a region *is* - its name, tag, enabled state and
+ * sampling - is shared, registered under the profiler's lock and never moved.
+ * A thread finds its lane through a one-entry thread-local cache. Writing a
+ * file (flush, finalize) and reset read every lane, so they must run while
+ * no other thread is inside a region: after an OpenMP parallel region, say,
+ * or once worker threads have been joined.
  *
  * This file is also included by scope_profiler.hpp when SP_HEADER_ONLY is
  * defined. Public definitions become C++17 inline functions/variables in
@@ -85,11 +109,44 @@
 
 #include "scope_profiler.h"
 
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#  include <sys/syscall.h>
+#endif
+
+/* Thread-local storage, in whichever spelling this compiler has. */
+#if defined(__cplusplus)
+#  define SP_TLS thread_local
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#  define SP_TLS _Thread_local
+#else
+#  define SP_TLS __thread
+#endif
+
+/* Loads and stores of values other threads read while this one writes them:
+ * relaxed where only the value matters, release/acquire where it publishes
+ * memory written before it (a new region, a new lane). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define SP_LOAD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#  define SP_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#  define SP_ACQUIRE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#  define SP_RELEASE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+#  define SP_FETCH_ADD(x, v) __atomic_fetch_add(&(x), (v), __ATOMIC_RELAXED)
+#else
+#  define SP_LOAD(x) (x)
+#  define SP_STORE(x, v) ((x) = (v))
+#  define SP_ACQUIRE(x) (x)
+#  define SP_RELEASE(x, v) ((x) = (v))
+#  define SP_FETCH_ADD(x, v) (((x) += (v)) - (v))
+#endif
 
 /* The line sampler is POSIX-only; elsewhere sp_start_sampling() reports
  * SP_ERR_UNSUPPORTED and everything else is unaffected. */
@@ -97,7 +154,6 @@
 #  define SP_HAVE_SAMPLING 1
 #  include <dlfcn.h>
 #  include <signal.h>
-#  include <stdint.h>
 #  include <sys/time.h>
 #  include <sys/ucontext.h>
 #endif
@@ -118,6 +174,20 @@ static const char SP_MAGIC[8] = {'S', 'C', 'O', 'P', 'E', 'P', 'R', 'F'};
  * region's own stack instead. */
 #define SP_MAX_OPEN 1024
 
+/* Regions live in chunks of this many, which never move once allocated, so
+ * a thread reading a region's definition never races a registration growing
+ * the table. SP_MAX_REGION_CHUNKS chunks bound the number of regions. */
+#define SP_CHUNK_SHIFT 8
+#define SP_CHUNK_SIZE (1 << SP_CHUNK_SHIFT)
+#define SP_MAX_REGION_CHUNKS 1024
+
+/* Most threads one profiler records; calls on further threads are ignored,
+ * with a warning. */
+#define SP_MAX_THREADS 1024
+
+/* Longest thread name kept, including the terminator. */
+#define SP_THREAD_NAME 64
+
 /* How long the cycle counter is compared against the OS clock, at least,
  * before its rate is trusted: the conversion error is about the clock's read
  * jitter (tens of ns) over this interval. */
@@ -133,6 +203,9 @@ static const char SP_MAGIC[8] = {'S', 'C', 'O', 'P', 'E', 'P', 'R', 'F'};
 #  endif
 #endif
 
+/* What a region is, shared by every thread. Written under the profiler's
+ * lock; `enabled` and `keep_every` are read on every call, with relaxed
+ * loads. */
 typedef struct {
     char *name;
     char *source_file;   /* NULL if unknown */
@@ -141,6 +214,10 @@ typedef struct {
     int user_enabled;    /* -1: follow the tag; 0/1: set explicitly */
     int enabled;         /* effective state, kept up to date */
     int64_t keep_every;  /* timeline sampling: 1 all, N one in N, 0 none */
+} sp_region_t;
+
+/* What one thread recorded of one region. Only that thread writes it. */
+typedef struct {
     int64_t keep_phase;  /* calls since the last kept one */
     int64_t *start_times; /* in ticks, see sp_ticks() */
     int64_t *end_times;
@@ -171,7 +248,27 @@ typedef struct {
     int64_t end_maximum;
     double shifted_sum;    /* sum of (duration - first), and of its square: */
     double shifted_square; /* the variance without a division per call */
-} sp_region_t;
+} sp_record_t;
+
+/* One thread's view of one profiler: its records, its open calls, and its
+ * row of the thread table. */
+typedef struct {
+    sp_record_t *records; /* indexed by region id */
+    int n_records;        /* records allocated: ids below this one */
+    /* Cross-region stack of open entries, for sp_profiler_end_last(): a
+     * region id, or -(id + 1) for a skipped entry. */
+    int open_stack[SP_MAX_OPEN];
+    int open_depth;
+    int paused;
+    sp_status last_error;
+    int index;            /* row in the thread table */
+    pthread_t thread;
+    int64_t native_id;    /* the OS's thread id, 0 if unknown */
+    char name[SP_THREAD_NAME];
+    int64_t start_ns;     /* when it first used the profiler */
+    int64_t end_ns;       /* when it exited, -1 while alive */
+    int64_t cpu_ns;       /* its CPU time at exit, -1 until then */
+} sp_lane;
 
 typedef struct {
     char **items;
@@ -180,9 +277,14 @@ typedef struct {
 } sp_tag_list;
 
 struct sp_profiler {
-    sp_region_t *regions;
-    int n_regions;
-    int regions_capacity;
+    sp_region_t *chunks[SP_MAX_REGION_CHUNKS];
+    int n_regions;      /* published with release once a region is complete */
+    sp_lane *lanes[SP_MAX_THREADS];
+    int n_lanes;        /* likewise */
+    int lanes_full;     /* set once a thread found no free lane */
+    pthread_mutex_t lock; /* registration, tags, lanes */
+    pthread_key_t exit_key; /* runs lane_thread_exit() as a thread ends */
+    int has_key;
     int rank_id;
     uint64_t id;
     char *output_prefix;
@@ -190,8 +292,7 @@ struct sp_profiler {
                          * output format changes, since the suffix does */
     sp_output_format format;
     int active;
-    sp_status last_error;
-    int paused;
+    sp_status last_error; /* for a thread with no lane */
     /* Enabled tags; all_tags for "*", minus the tags disabled since. */
     sp_tag_list tags;
     sp_tag_list excluded;
@@ -206,11 +307,17 @@ struct sp_profiler {
     /* Set once a file has been written: the rate is then fixed, so every
      * file this profiler writes converts the same ticks to the same ns. */
     int rate_frozen;
-    /* Cross-region stack of open entries, for sp_profiler_end_last(): a
-     * region id, or -(id + 1) for a skipped entry. */
-    int open_stack[SP_MAX_OPEN];
-    int open_depth;
 };
+
+/* The lane the calling thread last used, and whose profiler it belongs to.
+ * Profiler ids are never reused, so an entry for a destroyed profiler can
+ * never match a live one. */
+typedef struct {
+    uint64_t profiler_id;
+    sp_lane *lane;
+} sp_lane_cache;
+
+SP_IMPL_GLOBAL SP_TLS sp_lane_cache g_lane_cache = {0, NULL};
 
 /* Resolved on first use; -1 means "not yet probed", -2 "none works". Shared
  * by every profiler: which clock exists is a property of the machine, not of
@@ -248,8 +355,8 @@ typedef struct {
 /* Written by the signal handler, so no allocation or locking there: the
  * buffer is allocated up front and the handler only fills in slots. */
 SP_IMPL_GLOBAL sp_sample_t *g_samples = NULL;
-SP_IMPL_GLOBAL volatile size_t g_sample_count = 0;
-SP_IMPL_GLOBAL volatile size_t g_tick_count = 0;
+SP_IMPL_GLOBAL size_t g_sample_count = 0;
+SP_IMPL_GLOBAL size_t g_tick_count = 0;
 SP_IMPL_GLOBAL sp_profiler *g_sampled = NULL;
 SP_IMPL_GLOBAL int g_sample_hz = 0;      /* non-zero while the timer runs */
 SP_IMPL_GLOBAL int g_sample_hz_used = 0; /* rate of the last run, kept for the file */
@@ -428,6 +535,228 @@ static int64_t span_ns(const sp_profiler *profiler, int64_t ticks)
     return sp_round((double)ticks * profiler->ns_per_tick);
 }
 
+/* ---------------------------------------------------------------------- */
+/* Regions and lanes.                                                      */
+/* ---------------------------------------------------------------------- */
+
+/* Region `id`'s definition; `id` must be below n_regions. */
+static sp_region_t *region_at(const sp_profiler *profiler, int id)
+{
+    return &profiler->chunks[id >> SP_CHUNK_SHIFT][id & (SP_CHUNK_SIZE - 1)];
+}
+
+/* Number of regions, as published to every thread. */
+static int region_count(const sp_profiler *profiler)
+{
+    return SP_ACQUIRE(((sp_profiler *)profiler)->n_regions);
+}
+
+/* Number of lanes, as published to every thread. */
+static int lane_count(const sp_profiler *profiler)
+{
+    return SP_ACQUIRE(((sp_profiler *)profiler)->n_lanes);
+}
+
+/* The calling thread's CPU time, ns, or -1. */
+static int64_t thread_cpu_ns(void)
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+#endif
+    return -1;
+}
+
+/* A lane's CPU time: at exit if it has exited, else now, where the OS lets
+ * one thread read another's clock (Linux), or this is the calling thread. */
+static int64_t lane_cpu_ns(const sp_lane *lane)
+{
+    if (lane->end_ns >= 0) {
+        return lane->cpu_ns;
+    }
+    if (pthread_equal(lane->thread, pthread_self())) {
+        return thread_cpu_ns();
+    }
+#if defined(__linux__)
+    {
+        clockid_t clock;
+        struct timespec ts;
+
+        if (pthread_getcpuclockid(lane->thread, &clock) == 0 &&
+            clock_gettime(clock, &ts) == 0) {
+            return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+        }
+    }
+#endif
+    return -1;
+}
+
+/* pthread key destructor: the thread owning `value`'s lane is exiting. */
+static void lane_thread_exit(void *value)
+{
+    sp_lane *lane = (sp_lane *)value;
+
+    lane->cpu_ns = thread_cpu_ns();
+    SP_STORE(lane->end_ns, sp_now_ns());
+}
+
+/* The OS's id for the calling thread, and whether it is the main thread. */
+static int64_t current_native_id(int *is_main)
+{
+#if defined(__linux__)
+    long tid = syscall(SYS_gettid);
+
+    *is_main = tid == (long)getpid();
+    return (int64_t)tid;
+#elif defined(__APPLE__)
+    uint64_t tid = 0;
+
+    pthread_threadid_np(NULL, &tid);
+    *is_main = pthread_main_np() != 0;
+    return (int64_t)tid;
+#else
+    *is_main = 0;
+    return 0;
+#endif
+}
+
+/* The calling thread's live lane on `profiler`, created if `create` and
+ * missing. NULL when there is none and none can be made. */
+static sp_lane *find_lane(sp_profiler *profiler, int create)
+{
+    pthread_t self = pthread_self();
+    sp_lane *lane = NULL;
+    int count;
+    int i;
+    int is_main;
+
+    if (g_lane_cache.profiler_id == profiler->id) {
+        return g_lane_cache.lane;
+    }
+    pthread_mutex_lock(&profiler->lock);
+    count = profiler->n_lanes;
+    /* A dead thread's id can be reused by a new one; only live lanes match. */
+    for (i = 0; i < count; ++i) {
+        if (pthread_equal(profiler->lanes[i]->thread, self) &&
+            SP_LOAD(profiler->lanes[i]->end_ns) < 0) {
+            lane = profiler->lanes[i];
+            break;
+        }
+    }
+    if (lane == NULL && create) {
+        if (count == SP_MAX_THREADS) {
+            if (!profiler->lanes_full) {
+                fprintf(stderr,
+                        "scope_profiler: more than %d threads; calls on the "
+                        "further ones are not recorded\n",
+                        SP_MAX_THREADS);
+                profiler->lanes_full = 1;
+            }
+        } else if ((lane = (sp_lane *)calloc(1, sizeof(*lane))) != NULL) {
+            lane->index = count;
+            lane->thread = self;
+            lane->native_id = current_native_id(&is_main);
+            if (is_main) {
+                snprintf(lane->name, sizeof(lane->name), "main");
+            } else {
+                snprintf(lane->name, sizeof(lane->name), "thread %d", count);
+            }
+            lane->start_ns = sp_now_ns();
+            lane->end_ns = -1;
+            lane->cpu_ns = -1;
+            if (profiler->has_key) {
+                pthread_setspecific(profiler->exit_key, lane);
+            }
+            profiler->lanes[count] = lane;
+            SP_RELEASE(profiler->n_lanes, count + 1);
+        }
+    }
+    pthread_mutex_unlock(&profiler->lock);
+    if (lane != NULL) {
+        g_lane_cache.profiler_id = profiler->id;
+        g_lane_cache.lane = lane;
+    }
+    return lane;
+}
+
+/* The calling thread's lane, created on first use. */
+static sp_lane *current_lane(sp_profiler *profiler)
+{
+    if (g_lane_cache.profiler_id == profiler->id) {
+        return g_lane_cache.lane;
+    }
+    return find_lane(profiler, 1);
+}
+
+/* Make room in `lane` for the record of region `id`. 0 on success. */
+static int reserve_records(sp_lane *lane, int id)
+{
+    int capacity = lane->n_records > 0 ? lane->n_records : 16;
+    sp_record_t *bigger;
+
+    while (capacity <= id) {
+        capacity *= 2;
+    }
+    bigger = (sp_record_t *)realloc(lane->records, (size_t)capacity * sizeof(*bigger));
+    if (bigger == NULL) {
+        return 1;
+    }
+    memset(bigger + lane->n_records, 0,
+           (size_t)(capacity - lane->n_records) * sizeof(*bigger));
+    lane->records = bigger;
+    lane->n_records = capacity;
+    return 0;
+}
+
+/* Record `status` as the calling thread's last error. */
+static void set_error(sp_profiler *profiler, sp_status status)
+{
+    sp_lane *lane = find_lane(profiler, 0);
+
+    if (lane != NULL) {
+        lane->last_error = status;
+    } else {
+        profiler->last_error = status;
+    }
+}
+
+SP_IMPL_API int sp_profiler_set_thread_name(sp_profiler *profiler, const char *name)
+{
+    sp_lane *lane;
+
+    if (profiler == NULL || !profiler->active || name == NULL) {
+        return SP_ERR_INACTIVE;
+    }
+    lane = current_lane(profiler);
+    if (lane == NULL) {
+        return SP_ERR_NO_MEMORY;
+    }
+    pthread_mutex_lock(&profiler->lock);
+    snprintf(lane->name, sizeof(lane->name), "%s", name);
+    pthread_mutex_unlock(&profiler->lock);
+    lane->last_error = SP_OK;
+    return SP_OK;
+}
+
+SP_IMPL_API int sp_profiler_num_threads(const sp_profiler *profiler)
+{
+    return profiler != NULL ? lane_count(profiler) : 0;
+}
+
+SP_IMPL_API int sp_profiler_thread_index(sp_profiler *profiler)
+{
+    sp_lane *lane;
+
+    if (profiler == NULL || !profiler->active) {
+        return -1;
+    }
+    lane = current_lane(profiler);
+    return lane != NULL ? lane->index : -1;
+}
+
 SP_IMPL_API const char *sp_error_string(sp_status status)
 {
     switch (status) {
@@ -450,7 +779,15 @@ SP_IMPL_API int sp_profiler_is_active(const sp_profiler *profiler)
 
 SP_IMPL_API sp_status sp_profiler_last_error(const sp_profiler *profiler)
 {
-    return profiler != NULL ? profiler->last_error : SP_OK;
+    sp_lane *lane;
+
+    if (profiler == NULL) {
+        return SP_OK;
+    }
+    lane = profiler->active || profiler->n_lanes > 0
+               ? find_lane((sp_profiler *)profiler, 0)
+               : NULL;
+    return lane != NULL ? lane->last_error : profiler->last_error;
 }
 
 SP_IMPL_API uint64_t sp_profiler_id(const sp_profiler *profiler)
@@ -460,15 +797,15 @@ SP_IMPL_API uint64_t sp_profiler_id(const sp_profiler *profiler)
 
 SP_IMPL_API int sp_profiler_num_regions(const sp_profiler *profiler)
 {
-    return profiler != NULL ? profiler->n_regions : 0;
+    return profiler != NULL ? region_count(profiler) : 0;
 }
 
 SP_IMPL_API const char *sp_profiler_region_name(const sp_profiler *profiler, int region)
 {
-    if (profiler == NULL || region < 0 || region >= profiler->n_regions) {
+    if (profiler == NULL || region < 0 || region >= region_count(profiler)) {
         return NULL;
     }
-    return profiler->regions[region].name;
+    return region_at(profiler, region)->name;
 }
 
 /* Release a region's timestamp buffers but keep its name, source location and
@@ -476,23 +813,30 @@ SP_IMPL_API const char *sp_profiler_region_name(const sp_profiler *profiler, int
  * readable afterwards, matching the Fortran and Python APIs. */
 static void release_buffers(sp_profiler *profiler)
 {
+    int l;
     int i;
 
-    for (i = 0; i < profiler->n_regions; ++i) {
-        free(profiler->regions[i].start_times);
-        free(profiler->regions[i].end_times);
-        free(profiler->regions[i].work);
-        profiler->regions[i].start_times = NULL;
-        profiler->regions[i].end_times = NULL;
-        profiler->regions[i].work = NULL;
-        profiler->regions[i].capacity = 0;
-        profiler->regions[i].ptr = 0;
-        profiler->regions[i].depth = 0;
-        profiler->regions[i].timed_depth = 0;
-        profiler->regions[i].overflow = 0;
-        profiler->regions[i].skip_bits = 0;
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        sp_lane *lane = profiler->lanes[l];
+
+        for (i = 0; i < lane->n_records; ++i) {
+            sp_record_t *r = &lane->records[i];
+
+            free(r->start_times);
+            free(r->end_times);
+            free(r->work);
+            r->start_times = NULL;
+            r->end_times = NULL;
+            r->work = NULL;
+            r->capacity = 0;
+            r->ptr = 0;
+            r->depth = 0;
+            r->timed_depth = 0;
+            r->overflow = 0;
+            r->skip_bits = 0;
+        }
+        lane->open_depth = 0;
     }
-    profiler->open_depth = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -582,21 +926,26 @@ SP_IMPL_API int sp_profiler_tag_enabled(const sp_profiler *profiler, const char 
     return profiler->all_tags && tag_list_find(&profiler->excluded, tag, length) < 0;
 }
 
+/* Call with the lock held. */
 static void update_enabled(sp_profiler *profiler, sp_region_t *region)
 {
+    int enabled;
+
     if (region->user_enabled >= 0) {
-        region->enabled = region->user_enabled;
+        enabled = region->user_enabled;
     } else {
-        region->enabled = region->tag == NULL || sp_profiler_tag_enabled(profiler, region->tag);
+        enabled = region->tag == NULL || sp_profiler_tag_enabled(profiler, region->tag);
     }
+    SP_STORE(region->enabled, enabled);
 }
 
+/* Call with the lock held. */
 static void update_all_enabled(sp_profiler *profiler)
 {
     int i;
 
     for (i = 0; i < profiler->n_regions; ++i) {
-        update_enabled(profiler, &profiler->regions[i]);
+        update_enabled(profiler, region_at(profiler, i));
     }
 }
 
@@ -632,9 +981,11 @@ SP_IMPL_API int sp_profiler_enable_tag(sp_profiler *profiler, const char *tag)
     if (profiler == NULL || tag == NULL) {
         return SP_ERR_INACTIVE;
     }
+    pthread_mutex_lock(&profiler->lock);
     status = add_tag(profiler, tag, strlen(tag));
     update_all_enabled(profiler);
-    profiler->last_error = (sp_status)status;
+    pthread_mutex_unlock(&profiler->lock);
+    set_error(profiler, (sp_status)status);
     return status;
 }
 
@@ -645,6 +996,7 @@ SP_IMPL_API int sp_profiler_disable_tag(sp_profiler *profiler, const char *tag)
     if (profiler == NULL || tag == NULL) {
         return SP_ERR_INACTIVE;
     }
+    pthread_mutex_lock(&profiler->lock);
     if (strcmp(tag, "*") == 0) {
         profiler->all_tags = 0;
         tag_list_clear(&profiler->tags);
@@ -656,7 +1008,8 @@ SP_IMPL_API int sp_profiler_disable_tag(sp_profiler *profiler, const char *tag)
         }
     }
     update_all_enabled(profiler);
-    profiler->last_error = (sp_status)status;
+    pthread_mutex_unlock(&profiler->lock);
+    set_error(profiler, (sp_status)status);
     return status;
 }
 
@@ -684,48 +1037,62 @@ static void enable_tags_from_environment(sp_profiler *profiler)
 
 SP_IMPL_API const char *sp_profiler_region_tag(const sp_profiler *profiler, int region)
 {
-    if (profiler == NULL || region < 0 || region >= profiler->n_regions) {
+    if (profiler == NULL || region < 0 || region >= region_count(profiler)) {
         return NULL;
     }
-    return profiler->regions[region].tag;
+    return region_at(profiler, region)->tag;
 }
 
 SP_IMPL_API int sp_profiler_set_region_enabled(sp_profiler *profiler, int region, int enabled)
 {
-    if (profiler == NULL || region < 0 || region >= profiler->n_regions) {
+    if (profiler == NULL || region < 0 || region >= region_count(profiler)) {
         return SP_ERR_INACTIVE;
     }
-    profiler->regions[region].user_enabled = enabled < 0 ? -1 : (enabled != 0);
-    update_enabled(profiler, &profiler->regions[region]);
-    profiler->last_error = SP_OK;
+    pthread_mutex_lock(&profiler->lock);
+    region_at(profiler, region)->user_enabled = enabled < 0 ? -1 : (enabled != 0);
+    update_enabled(profiler, region_at(profiler, region));
+    pthread_mutex_unlock(&profiler->lock);
+    set_error(profiler, SP_OK);
     return SP_OK;
 }
 
 SP_IMPL_API int sp_profiler_region_enabled(const sp_profiler *profiler, int region)
 {
-    if (profiler == NULL || region < 0 || region >= profiler->n_regions) {
+    if (profiler == NULL || region < 0 || region >= region_count(profiler)) {
         return 0;
     }
-    return profiler->regions[region].enabled;
+    return SP_LOAD(region_at(profiler, region)->enabled);
 }
 
+/* Pauses are per thread: they belong to the block of code that took them. */
 SP_IMPL_API void sp_profiler_pause(sp_profiler *profiler)
 {
-    if (profiler != NULL) {
-        profiler->paused += 1;
+    sp_lane *lane;
+
+    if (profiler != NULL && profiler->active && (lane = current_lane(profiler)) != NULL) {
+        lane->paused += 1;
     }
 }
 
 SP_IMPL_API void sp_profiler_resume(sp_profiler *profiler)
 {
-    if (profiler != NULL && profiler->paused > 0) {
-        profiler->paused -= 1;
+    sp_lane *lane;
+
+    if (profiler != NULL && profiler->active && (lane = current_lane(profiler)) != NULL &&
+        lane->paused > 0) {
+        lane->paused -= 1;
     }
 }
 
 SP_IMPL_API int sp_profiler_is_paused(const sp_profiler *profiler)
 {
-    return profiler != NULL && profiler->paused > 0;
+    sp_lane *lane;
+
+    if (profiler == NULL || !profiler->active) {
+        return 0;
+    }
+    lane = find_lane((sp_profiler *)profiler, 0);
+    return lane != NULL && lane->paused > 0;
 }
 
 SP_IMPL_API int sp_profiler_set_region_sampling(
@@ -733,12 +1100,13 @@ SP_IMPL_API int sp_profiler_set_region_sampling(
     int region,
     int64_t keep_every)
 {
-    if (profiler == NULL || region < 0 || region >= profiler->n_regions || keep_every < 0) {
+    if (profiler == NULL || region < 0 || region >= region_count(profiler) || keep_every < 0) {
         return SP_ERR_INACTIVE;
     }
-    profiler->regions[region].keep_every = keep_every;
-    profiler->regions[region].keep_phase = 0;
-    profiler->last_error = SP_OK;
+    /* Each thread keeps its own phase; a new rate starts every thread's
+     * count afresh at its next call. */
+    SP_STORE(region_at(profiler, region)->keep_every, keep_every);
+    set_error(profiler, SP_OK);
     return SP_OK;
 }
 
@@ -756,8 +1124,10 @@ static sp_profiler *create_profiler(const char *prefix, int rank, int read_envir
     /* Before the early returns below, so even a profiler that never records
      * anything reports the format (and the output path) this build writes. */
     profiler->format = sp_default_output_format();
-    profiler->id = g_next_profiler_id++;
+    profiler->id = SP_FETCH_ADD(g_next_profiler_id, 1);
     profiler->ns_per_tick = 1.0;
+    pthread_mutex_init(&profiler->lock, NULL);
+    profiler->has_key = pthread_key_create(&profiler->exit_key, lane_thread_exit) == 0;
 
     resolve_clock();
     if (clock_id == (clockid_t)-2) {
@@ -819,17 +1189,30 @@ SP_IMPL_API void sp_destroy(sp_profiler *profiler)
         g_sampled = NULL;
     }
 #endif
+    /* First, so no thread exiting from here on calls into a freed lane. */
+    if (profiler->has_key) {
+        pthread_key_delete(profiler->exit_key);
+    }
+    if (g_lane_cache.profiler_id == profiler->id) {
+        g_lane_cache.profiler_id = 0;
+        g_lane_cache.lane = NULL;
+    }
+    release_buffers(profiler);
+    for (i = 0; i < profiler->n_lanes; ++i) {
+        free(profiler->lanes[i]->records);
+        free(profiler->lanes[i]);
+    }
     for (i = 0; i < profiler->n_regions; ++i) {
-        free(profiler->regions[i].name);
-        free(profiler->regions[i].source_file);
-        free(profiler->regions[i].tag);
-        free(profiler->regions[i].start_times);
-        free(profiler->regions[i].end_times);
-        free(profiler->regions[i].work);
+        free(region_at(profiler, i)->name);
+        free(region_at(profiler, i)->source_file);
+        free(region_at(profiler, i)->tag);
+    }
+    for (i = 0; i < SP_MAX_REGION_CHUNKS && profiler->chunks[i] != NULL; ++i) {
+        free(profiler->chunks[i]);
     }
     tag_list_free(&profiler->tags);
     tag_list_free(&profiler->excluded);
-    free(profiler->regions);
+    pthread_mutex_destroy(&profiler->lock);
     free(profiler->output_prefix);
     free(profiler->cached_path);
     free(profiler);
@@ -842,82 +1225,90 @@ static int sp_profiler_region_impl(
     const char *source_file,
     int source_line)
 {
-    sp_region_t *bigger;
     sp_region_t *region;
+    int chunk;
     int i;
+    int id;
 
     if (profiler == NULL) {
         return SP_INVALID_REGION;
     }
     if (!profiler->active || name == NULL) {
-        profiler->last_error = SP_ERR_INACTIVE;
+        set_error(profiler, SP_ERR_INACTIVE);
         return SP_INVALID_REGION;
     }
 
+    pthread_mutex_lock(&profiler->lock);
     for (i = 0; i < profiler->n_regions; ++i) {
-        if (strcmp(profiler->regions[i].name, name) == 0) {
+        region = region_at(profiler, i);
+        if (strcmp(region->name, name) == 0) {
             /* Backfill: a name first seen via plain sp_region() may be
              * re-registered later with a source location or a tag - take
              * them if this handle does not have them yet. Never overwrites
              * what it already has. */
-            if (source_file != NULL && profiler->regions[i].source_file == NULL) {
-                profiler->regions[i].source_file = strdup(source_file);
-                profiler->regions[i].source_line =
-                    profiler->regions[i].source_file != NULL ? source_line : -1;
+            if (source_file != NULL && region->source_file == NULL) {
+                region->source_file = strdup(source_file);
+                region->source_line = region->source_file != NULL ? source_line : -1;
             }
-            if (tag != NULL && profiler->regions[i].tag == NULL) {
-                profiler->regions[i].tag = strdup(tag);
-                update_enabled(profiler, &profiler->regions[i]);
+            if (tag != NULL && region->tag == NULL) {
+                region->tag = strdup(tag);
+                update_enabled(profiler, region);
             }
-            profiler->last_error = SP_OK;
+            pthread_mutex_unlock(&profiler->lock);
+            set_error(profiler, SP_OK);
             return i;
         }
     }
 
-    if (profiler->n_regions == profiler->regions_capacity) {
-        int capacity = profiler->regions_capacity == 0 ? 16 : profiler->regions_capacity * 2;
-
-        bigger = (sp_region_t *)realloc(
-            profiler->regions, (size_t)capacity * sizeof(*profiler->regions));
-        if (bigger == NULL) {
-            fprintf(stderr, "scope_profiler: out of memory registering '%s'\n", name);
-            profiler->last_error = SP_ERR_NO_MEMORY;
-            return SP_INVALID_REGION;
-        }
-        profiler->regions = bigger;
-        profiler->regions_capacity = capacity;
+    id = profiler->n_regions;
+    chunk = id >> SP_CHUNK_SHIFT;
+    if (chunk >= SP_MAX_REGION_CHUNKS) {
+        pthread_mutex_unlock(&profiler->lock);
+        fprintf(stderr, "scope_profiler: too many regions registering '%s'\n", name);
+        set_error(profiler, SP_ERR_NO_MEMORY);
+        return SP_INVALID_REGION;
+    }
+    if (profiler->chunks[chunk] == NULL) {
+        profiler->chunks[chunk] =
+            (sp_region_t *)calloc(SP_CHUNK_SIZE, sizeof(sp_region_t));
+    }
+    if (profiler->chunks[chunk] == NULL) {
+        pthread_mutex_unlock(&profiler->lock);
+        fprintf(stderr, "scope_profiler: out of memory registering '%s'\n", name);
+        set_error(profiler, SP_ERR_NO_MEMORY);
+        return SP_INVALID_REGION;
     }
 
-    region = &profiler->regions[profiler->n_regions];
+    region = region_at(profiler, id);
     memset(region, 0, sizeof(*region));
     region->name = strdup(name);
     region->source_line = -1;
     region->user_enabled = -1;
     region->keep_every = 1;
-    region->start_times = (int64_t *)malloc(SP_INITIAL_CAPACITY * sizeof(int64_t));
-    region->end_times = (int64_t *)malloc(SP_INITIAL_CAPACITY * sizeof(int64_t));
     if (tag != NULL) {
         region->tag = strdup(tag);
     }
-    if (region->name == NULL || region->start_times == NULL ||
-        region->end_times == NULL || (tag != NULL && region->tag == NULL)) {
+    if (region->name == NULL || (tag != NULL && region->tag == NULL)) {
         free(region->name);
         free(region->tag);
-        free(region->start_times);
-        free(region->end_times);
+        region->name = NULL;
+        region->tag = NULL;
+        pthread_mutex_unlock(&profiler->lock);
         fprintf(stderr, "scope_profiler: out of memory registering '%s'\n", name);
-        profiler->last_error = SP_ERR_NO_MEMORY;
+        set_error(profiler, SP_ERR_NO_MEMORY);
         return SP_INVALID_REGION;
     }
     if (source_file != NULL) {
         region->source_file = strdup(source_file);
         region->source_line = region->source_file != NULL ? source_line : -1;
     }
-    region->capacity = SP_INITIAL_CAPACITY;
     update_enabled(profiler, region);
+    /* Publish: a thread that sees the new count sees the whole region. */
+    SP_RELEASE(profiler->n_regions, id + 1);
+    pthread_mutex_unlock(&profiler->lock);
 
-    profiler->last_error = SP_OK;
-    return profiler->n_regions++;
+    set_error(profiler, SP_OK);
+    return id;
 }
 
 SP_IMPL_API int sp_profiler_region(sp_profiler *profiler, const char *name)
@@ -944,10 +1335,10 @@ SP_IMPL_API int sp_profiler_region_tagged(
     return sp_profiler_region_impl(profiler, name, tag, source_file, source_line);
 }
 
-/* Double a region's timestamp buffers. Returns 0 on success. */
-static int grow(sp_region_t *region)
+/* Double a record's timestamp buffers. Returns 0 on success. */
+static int grow(sp_record_t *region)
 {
-    int64_t capacity = region->capacity > 0 ? region->capacity * 2 : 1;
+    int64_t capacity = region->capacity > 0 ? region->capacity * 2 : SP_INITIAL_CAPACITY;
     int64_t *starts;
     int64_t *ends;
 
@@ -984,44 +1375,74 @@ static int grow(sp_region_t *region)
 /* Entering and leaving regions.                                           */
 /* ---------------------------------------------------------------------- */
 
-static void push_open(sp_profiler *profiler, int entry)
+static void push_open(sp_lane *lane, int entry)
 {
-    if (profiler->open_depth < SP_MAX_OPEN) {
-        profiler->open_stack[profiler->open_depth] = entry;
+    if (lane->open_depth < SP_MAX_OPEN) {
+        lane->open_stack[lane->open_depth] = entry;
     }
-    profiler->open_depth += 1;
+    lane->open_depth += 1;
 }
 
-static void pop_open(sp_profiler *profiler)
+static void pop_open(sp_lane *lane)
 {
-    if (profiler->open_depth > 0) {
-        profiler->open_depth -= 1;
+    if (lane->open_depth > 0) {
+        lane->open_depth -= 1;
     }
+}
+
+/* The calling thread's lane and its record of `region`, for a call on
+ * `profiler`. Returns NULL (and leaves *lane_out alone) when the call cannot
+ * be recorded: an inactive profiler, an unknown region, or no lane. */
+static sp_record_t *lane_record(sp_profiler *profiler, int region, sp_lane **lane_out)
+{
+    sp_lane *lane;
+
+    if (profiler == NULL || !profiler->active || region < 0 || region >= region_count(profiler)) {
+        return NULL;
+    }
+    lane = current_lane(profiler);
+    if (lane == NULL) {
+        return NULL;
+    }
+    if (region >= lane->n_records && reserve_records(lane, region) != 0) {
+        lane->last_error = SP_ERR_NO_MEMORY;
+        return NULL;
+    }
+    *lane_out = lane;
+    return &lane->records[region];
 }
 
 /* Push a timed entry onto `r`'s stack (which has room) and start its clock
  * last, so the bookkeeping is not part of the call. Returns its serial. */
-static int64_t begin_timed(sp_profiler *profiler, sp_region_t *r, int region)
+static int64_t begin_timed(
+    sp_profiler *profiler,
+    sp_lane *lane,
+    const sp_region_t *def,
+    sp_record_t *r,
+    int region)
 {
     int64_t slot = -1;
+    int64_t keep_every = SP_LOAD(((sp_region_t *)def)->keep_every);
     int d = r->depth;
 
-    if (r->keep_every == 1 || (r->keep_every > 1 && r->keep_phase == 0)) {
+    if (keep_every == 1 || (keep_every > 1 && r->keep_phase == 0)) {
         if (r->ptr < r->capacity || grow(r) == 0) {
             slot = r->ptr;
             r->ptr += 1;
         } else {
             fprintf(stderr, "scope_profiler: out of memory recording '%s'; "
                             "this call is counted but keeps no event\n",
-                    r->name);
-            profiler->last_error = SP_ERR_NO_MEMORY;
+                    def->name);
+            lane->last_error = SP_ERR_NO_MEMORY;
         }
     }
-    if (r->keep_every > 1) {
+    if (keep_every > 1) {
         r->keep_phase += 1;
-        if (r->keep_phase >= r->keep_every) {
+        if (r->keep_phase >= keep_every) {
             r->keep_phase = 0;
         }
+    } else {
+        r->keep_phase = 0;
     }
     if (slot >= 0 && r->work != NULL) {
         r->work[slot] = NAN;
@@ -1032,69 +1453,76 @@ static int64_t begin_timed(sp_profiler *profiler, sp_region_t *r, int region)
     r->skip_bits &= ~((uint64_t)1 << d);
     r->depth = d + 1;
     r->timed_depth += 1;
-    push_open(profiler, region);
+    push_open(lane, region);
     r->open_starts[d] = sp_ticks(profiler);
     return r->num_calls;
 }
 
 SP_IMPL_API void sp_profiler_begin(sp_profiler *profiler, int region)
 {
-    sp_region_t *r;
+    sp_lane *lane;
+    sp_record_t *r = lane_record(profiler, region, &lane);
+    sp_region_t *def;
 
-    if (profiler == NULL || !profiler->active || region < 0 || region >= profiler->n_regions) {
+    if (r == NULL) {
         return;
     }
-    r = &profiler->regions[region];
+    def = region_at(profiler, region);
 
     if (r->depth >= SP_MAX_DEPTH) {
         if (r->overflow == 0) {
             fprintf(stderr,
                     "scope_profiler: region '%s' nested deeper than %d; "
                     "the deeper calls are not timed\n",
-                    r->name, SP_MAX_DEPTH);
+                    def->name, SP_MAX_DEPTH);
         }
         r->overflow += 1;
         return;
     }
-    if (!r->enabled || profiler->paused) {
+    if (!SP_LOAD(def->enabled) || lane->paused) {
         r->skip_bits |= (uint64_t)1 << r->depth;
         r->depth += 1;
-        push_open(profiler, -(region + 1));
+        push_open(lane, -(region + 1));
         return;
     }
-    begin_timed(profiler, r, region);
-    profiler->last_error = SP_OK;
+    begin_timed(profiler, lane, def, r, region);
+    lane->last_error = SP_OK;
 }
 
 SP_IMPL_API int sp_profiler_work(sp_profiler *profiler, double amount)
 {
-    sp_region_t *r;
+    sp_lane *lane;
+    sp_record_t *r;
     int entry;
     int64_t slot;
 
     if (profiler == NULL || !profiler->active) {
         return SP_ERR_INACTIVE;
     }
-    if (profiler->open_depth <= 0 || profiler->open_depth > SP_MAX_OPEN) {
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+    lane = current_lane(profiler);
+    if (lane == NULL) {
+        return SP_ERR_NO_MEMORY;
+    }
+    if (lane->open_depth <= 0 || lane->open_depth > SP_MAX_OPEN) {
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return SP_ERR_UNMATCHED_END;
     }
-    entry = profiler->open_stack[profiler->open_depth - 1];
+    entry = lane->open_stack[lane->open_depth - 1];
     if (entry < 0) {
         /* The innermost call is skipped (disabled or paused): nothing to
          * attach the work to, and nothing wrong either. */
-        profiler->last_error = SP_OK;
+        lane->last_error = SP_OK;
         return SP_OK;
     }
-    r = &profiler->regions[entry];
+    r = &lane->records[entry];
     if (r->depth <= 0) {
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return SP_ERR_UNMATCHED_END;
     }
     slot = r->open_slots[r->depth - 1];
     if (slot < 0) {
         /* Timed, but sampling keeps no event for this call. */
-        profiler->last_error = SP_OK;
+        lane->last_error = SP_OK;
         return SP_OK;
     }
     if (r->work == NULL) {
@@ -1102,7 +1530,7 @@ SP_IMPL_API int sp_profiler_work(sp_profiler *profiler, double amount)
 
         r->work = (double *)malloc((size_t)r->capacity * sizeof(double));
         if (r->work == NULL) {
-            profiler->last_error = SP_ERR_NO_MEMORY;
+            lane->last_error = SP_ERR_NO_MEMORY;
             return SP_ERR_NO_MEMORY;
         }
         for (i = 0; i < r->capacity; ++i) {
@@ -1110,14 +1538,14 @@ SP_IMPL_API int sp_profiler_work(sp_profiler *profiler, double amount)
         }
     }
     r->work[slot] = amount;
-    profiler->last_error = SP_OK;
+    lane->last_error = SP_OK;
     return SP_OK;
 }
 
 /* End `region`'s innermost entry, which is timed, recording it into the
  * statistics and, if it kept a slot, the timeline. Does not touch the
  * cross-region open_stack; callers pop that themselves. */
-static void end_timed(sp_profiler *profiler, sp_region_t *region)
+static void end_timed(sp_profiler *profiler, sp_lane *lane, sp_record_t *region)
 {
     int64_t end = sp_ticks(profiler);
     int64_t start;
@@ -1163,108 +1591,119 @@ static void end_timed(sp_profiler *profiler, sp_region_t *region)
     region->last = duration;
     region->total += duration;
     region->stat_calls += 1;
-    profiler->last_error = SP_OK;
+    lane->last_error = SP_OK;
 }
 
 /* Close `r`'s innermost entry, whichever kind it is. */
-static void end_entry(sp_profiler *profiler, sp_region_t *r)
+static void end_entry(sp_profiler *profiler, sp_lane *lane, sp_record_t *r)
 {
     if ((r->skip_bits >> (r->depth - 1)) & 1u) {
         r->depth -= 1;
         r->skip_bits &= ~((uint64_t)1 << r->depth);
         return;
     }
-    end_timed(profiler, r);
+    end_timed(profiler, lane, r);
 }
 
 SP_IMPL_API void sp_profiler_end(sp_profiler *profiler, int region)
 {
-    sp_region_t *r;
+    sp_lane *lane;
+    sp_record_t *r = lane_record(profiler, region, &lane);
 
-    if (profiler == NULL || !profiler->active || region < 0 || region >= profiler->n_regions) {
+    if (r == NULL) {
         return;
     }
-    r = &profiler->regions[region];
-
     if (r->overflow > 0) {
         r->overflow -= 1;
         return;
     }
     if (r->depth <= 0) {
         fprintf(stderr, "scope_profiler: sp_end('%s') without a matching sp_begin\n",
-                r->name);
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+                region_at(profiler, region)->name);
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return;
     }
-    pop_open(profiler);
-    end_entry(profiler, r);
+    pop_open(lane);
+    end_entry(profiler, lane, r);
 }
 
 SP_IMPL_API int sp_profiler_end_last(sp_profiler *profiler)
 {
+    sp_lane *lane;
     int entry;
     int region;
-    sp_region_t *r;
+    sp_record_t *r;
 
-    if (profiler == NULL || !profiler->active || profiler->open_depth <= 0) {
-        if (profiler != NULL) {
-            profiler->last_error = SP_ERR_UNMATCHED_END;
-        }
+    if (profiler == NULL || !profiler->active) {
         return SP_ERR_UNMATCHED_END;
     }
-    profiler->open_depth -= 1;
-    if (profiler->open_depth >= SP_MAX_OPEN) {
+    lane = current_lane(profiler);
+    if (lane == NULL) {
+        return SP_ERR_UNMATCHED_END;
+    }
+    if (lane->open_depth <= 0) {
+        lane->last_error = SP_ERR_UNMATCHED_END;
+        return SP_ERR_UNMATCHED_END;
+    }
+    lane->open_depth -= 1;
+    if (lane->open_depth >= SP_MAX_OPEN) {
         /* This entry's region id was never recorded (stack overflowed while
          * it was pushed); nothing safe to end. */
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return SP_ERR_UNMATCHED_END;
     }
-    entry = profiler->open_stack[profiler->open_depth];
+    entry = lane->open_stack[lane->open_depth];
     region = entry >= 0 ? entry : -entry - 1;
-    if (region >= profiler->n_regions || profiler->regions[region].depth <= 0) {
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+    if (region >= lane->n_records || lane->records[region].depth <= 0) {
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return SP_ERR_UNMATCHED_END;
     }
-    r = &profiler->regions[region];
-    end_entry(profiler, r);
-    profiler->last_error = SP_OK;
+    r = &lane->records[region];
+    end_entry(profiler, lane, r);
+    lane->last_error = SP_OK;
     return SP_OK;
 }
 
 SP_IMPL_API sp_scope sp_profiler_scope_begin(sp_profiler *profiler, int region)
 {
     sp_scope scope;
-    sp_region_t *r;
+    sp_lane *lane = NULL;
+    sp_record_t *r;
+    sp_region_t *def;
 
     scope.profiler = profiler;
     scope.region = region;
     scope.slot = -1;
+    scope.lane = NULL;
 
-    if (profiler == NULL || !profiler->active || region < 0 || region >= profiler->n_regions) {
+    r = lane_record(profiler, region, &lane);
+    if (r == NULL) {
         return scope;
     }
-    r = &profiler->regions[region];
+    def = region_at(profiler, region);
     /* A disabled or paused scope pushes nothing: its token is inert, and its
      * destructor ends nothing. */
-    if (!r->enabled || profiler->paused) {
+    if (!SP_LOAD(def->enabled) || lane->paused) {
         return scope;
     }
     if (r->depth >= SP_MAX_DEPTH) {
         fprintf(stderr,
                 "scope_profiler: region '%s' nested deeper than %d; "
                 "this call is not timed\n",
-                r->name, SP_MAX_DEPTH);
+                def->name, SP_MAX_DEPTH);
         return scope;
     }
-    scope.slot = begin_timed(profiler, r, region);
-    profiler->last_error = SP_OK;
+    scope.lane = lane;
+    scope.slot = begin_timed(profiler, lane, def, r, region);
+    lane->last_error = SP_OK;
     return scope;
 }
 
 SP_IMPL_API int sp_scope_end(sp_scope *scope)
 {
     sp_profiler *profiler;
-    sp_region_t *r;
+    sp_lane *lane;
+    sp_record_t *r;
     int top;
 
     if (scope == NULL || scope->slot < 0) {
@@ -1272,11 +1711,20 @@ SP_IMPL_API int sp_scope_end(sp_scope *scope)
     }
     profiler = scope->profiler;
     if (profiler == NULL || !profiler->active ||
-        scope->region < 0 || scope->region >= profiler->n_regions) {
+        scope->region < 0 || scope->region >= region_count(profiler)) {
         scope->slot = -1;
         return SP_ERR_UNMATCHED_END;
     }
-    r = &profiler->regions[scope->region];
+    lane = current_lane(profiler);
+    if (lane == NULL || lane != (sp_lane *)scope->lane) {
+        /* A token belongs to the thread that opened it; ending it from
+         * another would close that thread's call with this one's clock. */
+        if (lane != NULL) {
+            lane->last_error = SP_ERR_UNMATCHED_END;
+        }
+        return SP_ERR_UNMATCHED_END;
+    }
+    r = &lane->records[scope->region];
     top = r->depth - 1;
 
     if (top < 0 || ((r->skip_bits >> top) & 1u) || r->open_serials[top] != scope->slot) {
@@ -1296,48 +1744,57 @@ SP_IMPL_API int sp_scope_end(sp_scope *scope)
         if (!open) {
             scope->slot = -1;
         }
-        profiler->last_error = SP_ERR_UNMATCHED_END;
+        lane->last_error = SP_ERR_UNMATCHED_END;
         return SP_ERR_UNMATCHED_END;
     }
 
-    pop_open(profiler);
-    end_timed(profiler, r);
+    pop_open(lane);
+    end_timed(profiler, lane, r);
     scope->slot = -1;
     return SP_OK;
 }
 
 SP_IMPL_API int sp_profiler_reset(sp_profiler *profiler)
 {
+    int l;
     int i;
 
     if (profiler == NULL) {
         return SP_ERR_INACTIVE;
     }
-    for (i = 0; i < profiler->n_regions; ++i) {
-        if (profiler->regions[i].depth != 0) {
-            profiler->last_error = SP_ERR_OPEN_SCOPES;
-            return SP_ERR_OPEN_SCOPES;
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        sp_lane *lane = profiler->lanes[l];
+
+        for (i = 0; i < lane->n_records; ++i) {
+            if (lane->records[i].depth != 0) {
+                set_error(profiler, SP_ERR_OPEN_SCOPES);
+                return SP_ERR_OPEN_SCOPES;
+            }
         }
     }
-    for (i = 0; i < profiler->n_regions; ++i) {
-        sp_region_t *r = &profiler->regions[i];
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        sp_lane *lane = profiler->lanes[l];
 
-        r->ptr = 0;
-        r->num_calls = 0;
-        r->keep_phase = 0;
-        r->stat_calls = 0;
-        r->total = 0;
-        r->minimum = 0;
-        r->maximum = 0;
-        r->first = 0;
-        r->last = 0;
-        r->start_minimum = 0;
-        r->end_maximum = 0;
-        r->shifted_sum = 0.0;
-        r->shifted_square = 0.0;
+        for (i = 0; i < lane->n_records; ++i) {
+            sp_record_t *r = &lane->records[i];
+
+            r->ptr = 0;
+            r->num_calls = 0;
+            r->keep_phase = 0;
+            r->stat_calls = 0;
+            r->total = 0;
+            r->minimum = 0;
+            r->maximum = 0;
+            r->first = 0;
+            r->last = 0;
+            r->start_minimum = 0;
+            r->end_maximum = 0;
+            r->shifted_sum = 0.0;
+            r->shifted_square = 0.0;
+        }
+        lane->open_depth = 0;
     }
-    profiler->open_depth = 0;
-    profiler->last_error = SP_OK;
+    set_error(profiler, SP_OK);
     return SP_OK;
 }
 
@@ -1346,18 +1803,49 @@ SP_IMPL_API int sp_profiler_get_region_stats(
     int region,
     sp_region_stats *stats)
 {
-    const sp_region_t *r;
+    sp_profiler *mutable_profiler = (sp_profiler *)profiler;
+    int64_t total = 0;
+    int64_t minimum = 0;
+    int64_t maximum = 0;
+    int64_t completed = 0;
+    int lanes;
+    int l;
 
-    if (profiler == NULL || stats == NULL || region < 0 || region >= profiler->n_regions) {
+    if (profiler == NULL || stats == NULL || region < 0 || region >= region_count(profiler)) {
         return SP_ERR_INACTIVE;
     }
     /* The rate is a cache of the clock, not observable state. */
-    calibrate((sp_profiler *)profiler);
-    r = &profiler->regions[region];
-    stats->calls = r->num_calls;
-    stats->total_ns = span_ns(profiler, r->total);
-    stats->min_ns = span_ns(profiler, r->minimum);
-    stats->max_ns = span_ns(profiler, r->maximum);
+    pthread_mutex_lock(&mutable_profiler->lock);
+    calibrate(mutable_profiler);
+    pthread_mutex_unlock(&mutable_profiler->lock);
+    stats->calls = 0;
+    lanes = lane_count(profiler);
+    /* Summed over threads. Exact once they are done; while they run, each
+     * thread's part is as of some recent moment. */
+    for (l = 0; l < lanes; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
+        const sp_record_t *r;
+
+        if (region >= lane->n_records) {
+            continue;
+        }
+        r = &lane->records[region];
+        stats->calls += r->num_calls;
+        if (r->stat_calls == 0) {
+            continue;
+        }
+        if (completed == 0 || r->minimum < minimum) {
+            minimum = r->minimum;
+        }
+        if (completed == 0 || r->maximum > maximum) {
+            maximum = r->maximum;
+        }
+        completed += r->stat_calls;
+        total += r->total;
+    }
+    stats->total_ns = span_ns(profiler, total);
+    stats->min_ns = span_ns(profiler, minimum);
+    stats->max_ns = span_ns(profiler, maximum);
     return SP_OK;
 }
 
@@ -1376,7 +1864,7 @@ typedef struct {
     double m2;
 } sp_stats_ns;
 
-static void region_stats_ns(const sp_profiler *profiler, const sp_region_t *r, sp_stats_ns *out)
+static void region_stats_ns(const sp_profiler *profiler, const sp_record_t *r, sp_stats_ns *out)
 {
     double scale = profiler->cycle_counter ? profiler->ns_per_tick : 1.0;
 
@@ -1475,11 +1963,11 @@ SP_IMPL_API int sp_profiler_set_output_format(sp_profiler *profiler, sp_output_f
     if (format == SP_OUTPUT_HDF5 && !sp_hdf5_available()) {
         /* Keep the format the profiler already has: a program that always
          * asks for HDF5 still gets a trace out of a build without it. */
-        profiler->last_error = SP_ERR_UNSUPPORTED;
+        set_error(profiler, SP_ERR_UNSUPPORTED);
         return SP_ERR_UNSUPPORTED;
     }
     if (format != SP_OUTPUT_HDF5 && format != SP_OUTPUT_TRACE) {
-        profiler->last_error = SP_ERR_UNSUPPORTED;
+        set_error(profiler, SP_ERR_UNSUPPORTED);
         return SP_ERR_UNSUPPORTED;
     }
     if (format != profiler->format) {
@@ -1488,7 +1976,7 @@ SP_IMPL_API int sp_profiler_set_output_format(sp_profiler *profiler, sp_output_f
         profiler->cached_path = NULL;
         profiler->format = format;
     }
-    profiler->last_error = SP_OK;
+    set_error(profiler, SP_OK);
     return SP_OK;
 }
 
@@ -1526,10 +2014,10 @@ SP_IMPL_API const char *sp_profiler_output_path(const sp_profiler *profiler)
     return output_path((sp_profiler *)profiler);
 }
 
-/* How many of a region's kept slots have both a start and an end time:
+/* How many of a record's kept slots have both a start and an end time:
  * everything, unless a call that kept a slot is still open, in which case its
  * slot (and any nested ones after it) has no end time yet and is excluded. */
-static int64_t written_count(const sp_region_t *region)
+static int64_t written_count(const sp_record_t *region)
 {
     int i;
 
@@ -1541,47 +2029,197 @@ static int64_t written_count(const sp_region_t *region)
     return region->ptr;
 }
 
-/* Whether the writers include a region: it has events, or completed calls
- * whose events sampling dropped. */
-static int has_output(const sp_region_t *region)
+/* Fold one thread's statistics of a region into `total`. */
+static void merge_stats(sp_stats_ns *total, const sp_stats_ns *part)
 {
-    return written_count(region) > 0 || region->stat_calls > 0;
+    int64_t calls;
+    double delta;
+
+    if (part->calls == 0) {
+        return;
+    }
+    if (total->calls == 0) {
+        *total = *part;
+        return;
+    }
+    calls = total->calls + part->calls;
+    delta = part->mean - total->mean;
+    total->m2 += part->m2 + delta * delta * (double)total->calls * (double)part->calls / (double)calls;
+    total->mean += delta * (double)part->calls / (double)calls;
+    total->total += part->total;
+    if (part->minimum < total->minimum) {
+        total->minimum = part->minimum;
+    }
+    if (part->maximum > total->maximum) {
+        total->maximum = part->maximum;
+    }
+    /* First and last are the calls that started first and ended last. */
+    if (part->start_minimum < total->start_minimum) {
+        total->start_minimum = part->start_minimum;
+        total->first = part->first;
+    }
+    if (part->end_maximum > total->end_maximum) {
+        total->end_maximum = part->end_maximum;
+        total->last = part->last;
+    }
+    total->calls = calls;
 }
 
-/* A region's first `count` start (or end) times converted to nanoseconds,
- * `chunk` values at a time starting at `offset`, into `buffer`. */
-static void export_times(
-    const sp_profiler *profiler,
-    const int64_t *ticks,
-    int64_t offset,
-    int64_t chunk,
-    int64_t *buffer)
-{
-    int64_t i;
+/* One region as the writers see it: every thread's kept events merged in
+ * start order, in nanoseconds, and the statistics of all their calls. */
+typedef struct {
+    const sp_region_t *def;
+    int64_t count;     /* events */
+    int64_t *starts;
+    int64_t *ends;
+    double *work;      /* NULL when no call reported any */
+    int32_t *threads;  /* thread table index of each event */
+    sp_stats_ns stats; /* every completed call, kept or not */
+} sp_export;
 
-    for (i = 0; i < chunk; ++i) {
-        buffer[i] = time_ns(profiler, ticks[offset + i]);
-    }
+static void export_free(sp_export *region)
+{
+    free(region->starts);
+    free(region->ends);
+    free(region->work);
+    free(region->threads);
+    memset(region, 0, sizeof(*region));
 }
 
-/* Write `count` timestamps converted to nanoseconds; 0 on success. */
-static int write_times(const sp_profiler *profiler, const int64_t *ticks, int64_t count, FILE *out)
+/* Whether the writers include region `id`: some thread has events of it, or
+ * completed calls whose events sampling dropped. */
+static int region_has_output(const sp_profiler *profiler, int id)
 {
-    int64_t buffer[4096];
-    int64_t offset;
+    int l;
 
-    if (!profiler->cycle_counter) {
-        return fwrite(ticks, sizeof(int64_t), (size_t)count, out) != (size_t)count;
-    }
-    for (offset = 0; offset < count; offset += 4096) {
-        int64_t chunk = count - offset < 4096 ? count - offset : 4096;
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
 
-        export_times(profiler, ticks, offset, chunk, buffer);
-        if (fwrite(buffer, sizeof(int64_t), (size_t)chunk, out) != (size_t)chunk) {
+        if (id < lane->n_records &&
+            (written_count(&lane->records[id]) > 0 || lane->records[id].stat_calls > 0)) {
             return 1;
         }
     }
     return 0;
+}
+
+/* Build region `id`'s export. Call after calibrate(). 0 on success, else out
+ * of memory (and `out` is left empty). */
+static int export_region(const sp_profiler *profiler, int id, sp_export *out)
+{
+    int n_lanes = profiler->n_lanes;
+    int64_t *next = NULL;
+    int64_t *count = NULL;
+    int has_work = 0;
+    int64_t total = 0;
+    int64_t e;
+    int l;
+
+    memset(out, 0, sizeof(*out));
+    out->def = region_at(profiler, id);
+    next = (int64_t *)calloc((size_t)(n_lanes > 0 ? n_lanes : 1), sizeof(int64_t));
+    count = (int64_t *)calloc((size_t)(n_lanes > 0 ? n_lanes : 1), sizeof(int64_t));
+    if (next == NULL || count == NULL) {
+        free(next);
+        free(count);
+        return 1;
+    }
+    for (l = 0; l < n_lanes; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
+        sp_stats_ns part;
+
+        if (id >= lane->n_records) {
+            continue;
+        }
+        count[l] = written_count(&lane->records[id]);
+        total += count[l];
+        has_work |= count[l] > 0 && lane->records[id].work != NULL;
+        region_stats_ns(profiler, &lane->records[id], &part);
+        merge_stats(&out->stats, &part);
+    }
+
+    out->count = total;
+    out->starts = (int64_t *)malloc((size_t)(total > 0 ? total : 1) * sizeof(int64_t));
+    out->ends = (int64_t *)malloc((size_t)(total > 0 ? total : 1) * sizeof(int64_t));
+    out->threads = (int32_t *)malloc((size_t)(total > 0 ? total : 1) * sizeof(int32_t));
+    if (has_work) {
+        out->work = (double *)malloc((size_t)(total > 0 ? total : 1) * sizeof(double));
+    }
+    if (out->starts == NULL || out->ends == NULL || out->threads == NULL ||
+        (has_work && out->work == NULL)) {
+        free(next);
+        free(count);
+        export_free(out);
+        return 1;
+    }
+
+    /* Each thread's events are already in start order; merge them. Picking
+     * the earliest head is linear in the number of threads, which is small
+     * next to the number of events. */
+    for (e = 0; e < total; ++e) {
+        int best = -1;
+        int64_t best_start = 0;
+        const sp_record_t *r;
+        int64_t slot;
+
+        for (l = 0; l < n_lanes; ++l) {
+            int64_t start;
+
+            if (next[l] >= count[l]) {
+                continue;
+            }
+            start = profiler->lanes[l]->records[id].start_times[next[l]];
+            if (best < 0 || start < best_start) {
+                best = l;
+                best_start = start;
+            }
+        }
+        r = &profiler->lanes[best]->records[id];
+        slot = next[best]++;
+        out->starts[e] = time_ns(profiler, r->start_times[slot]);
+        out->ends[e] = time_ns(profiler, r->end_times[slot]);
+        out->threads[e] = (int32_t)best;
+        if (has_work) {
+            out->work[e] = r->work != NULL ? r->work[slot] : NAN;
+        }
+    }
+    free(next);
+    free(count);
+    return 0;
+}
+
+/* Write a length-prefixed string; 0 on success. */
+static int write_text(FILE *out, const char *text)
+{
+    int32_t length = (int32_t)strlen(text);
+
+    return fwrite(&length, sizeof(length), 1, out) != 1 ||
+           fwrite(text, 1, (size_t)length, out) != (size_t)length;
+}
+
+/* The thread table, as format version 5 stores it; 0 on success. */
+static int write_thread_table(sp_profiler *profiler, FILE *out)
+{
+    int32_t n_threads = (int32_t)profiler->n_lanes;
+    int failed = 0;
+    int l;
+
+    failed |= fwrite(&n_threads, sizeof(n_threads), 1, out) != 1;
+    pthread_mutex_lock(&profiler->lock);
+    for (l = 0; l < profiler->n_lanes && !failed; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
+        int64_t fields[5];
+
+        fields[0] = (int64_t)(uintptr_t)lane->thread;
+        fields[1] = lane->native_id;
+        fields[2] = lane->start_ns;
+        fields[3] = SP_LOAD(((sp_lane *)lane)->end_ns);
+        fields[4] = lane_cpu_ns(lane);
+        failed |= write_text(out, lane->name);
+        failed |= fwrite(fields, sizeof(int64_t), 5, out) != 5;
+    }
+    pthread_mutex_unlock(&profiler->lock);
+    return failed;
 }
 
 /* Shared by sp_profiler_flush() and sp_profiler_finalize(). Does not modify
@@ -1599,7 +2237,7 @@ static int write_trace(sp_profiler *profiler)
     int failed = 0;
 
     for (i = 0; i < profiler->n_regions; ++i) {
-        if (has_output(&profiler->regions[i])) {
+        if (region_has_output(profiler, i)) {
             written_regions += 1;
         }
     }
@@ -1607,14 +2245,14 @@ static int write_trace(sp_profiler *profiler)
     path = output_path(profiler);
     if (path == NULL) {
         fprintf(stderr, "scope_profiler: out of memory writing the trace\n");
-        profiler->last_error = SP_ERR_NO_MEMORY;
+        set_error(profiler, SP_ERR_NO_MEMORY);
         return 1;
     }
 
     out = fopen(path, "wb");
     if (out == NULL) {
         fprintf(stderr, "scope_profiler: cannot write %s\n", path);
-        profiler->last_error = SP_ERR_IO;
+        set_error(profiler, SP_ERR_IO);
         return 1;
     }
 
@@ -1623,58 +2261,54 @@ static int write_trace(sp_profiler *profiler)
     failed |= fwrite(&rank, sizeof(rank), 1, out) != 1;
     failed |= fwrite(&written_regions, sizeof(written_regions), 1, out) != 1;
     failed |= fwrite(&overhead, sizeof(overhead), 1, out) != 1;
+    failed |= write_thread_table(profiler, out);
 
     for (i = 0; i < profiler->n_regions && !failed; ++i) {
-        sp_region_t *region = &profiler->regions[i];
-        sp_stats_ns stats;
+        const sp_region_t *region;
+        sp_export merged;
         int64_t fields[8];
         double moments[2];
-        int32_t name_len;
-        int32_t source_len;
         int32_t source_line;
-        int32_t tag_len;
-        int64_t count;
+        int32_t has_work;
+        size_t count;
 
-        if (!has_output(region)) {
+        if (!region_has_output(profiler, i)) {
             continue;
         }
-        count = written_count(region);
-        region_stats_ns(profiler, region, &stats);
-        name_len = (int32_t)strlen(region->name);
-        source_len = region->source_file != NULL ? (int32_t)strlen(region->source_file) : 0;
+        if (export_region(profiler, i, &merged) != 0) {
+            fprintf(stderr, "scope_profiler: out of memory writing %s\n", path);
+            set_error(profiler, SP_ERR_NO_MEMORY);
+            failed = 1;
+            break;
+        }
+        region = merged.def;
+        count = (size_t)merged.count;
         source_line = region->source_file != NULL ? region->source_line : -1;
-        tag_len = region->tag != NULL ? (int32_t)strlen(region->tag) : 0;
 
-        failed |= fwrite(&name_len, sizeof(name_len), 1, out) != 1;
-        failed |= fwrite(region->name, 1, (size_t)name_len, out) != (size_t)name_len;
-        failed |= fwrite(&source_len, sizeof(source_len), 1, out) != 1;
-        failed |= source_len > 0 &&
-                  fwrite(region->source_file, 1, (size_t)source_len, out) != (size_t)source_len;
+        failed |= write_text(out, region->name);
+        failed |= write_text(out, region->source_file != NULL ? region->source_file : "");
         failed |= fwrite(&source_line, sizeof(source_line), 1, out) != 1;
-        failed |= fwrite(&tag_len, sizeof(tag_len), 1, out) != 1;
-        failed |= tag_len > 0 && fwrite(region->tag, 1, (size_t)tag_len, out) != (size_t)tag_len;
-        fields[0] = stats.calls;
-        fields[1] = stats.total;
-        fields[2] = stats.minimum;
-        fields[3] = stats.maximum;
-        fields[4] = stats.first;
-        fields[5] = stats.last;
-        fields[6] = stats.start_minimum;
-        fields[7] = stats.end_maximum;
-        moments[0] = stats.mean;
-        moments[1] = stats.m2;
+        failed |= write_text(out, region->tag != NULL ? region->tag : "");
+        fields[0] = merged.stats.calls;
+        fields[1] = merged.stats.total;
+        fields[2] = merged.stats.minimum;
+        fields[3] = merged.stats.maximum;
+        fields[4] = merged.stats.first;
+        fields[5] = merged.stats.last;
+        fields[6] = merged.stats.start_minimum;
+        fields[7] = merged.stats.end_maximum;
+        moments[0] = merged.stats.mean;
+        moments[1] = merged.stats.m2;
         failed |= fwrite(fields, sizeof(int64_t), 8, out) != 8;
         failed |= fwrite(moments, sizeof(double), 2, out) != 2;
-        failed |= fwrite(&count, sizeof(count), 1, out) != 1;
-        failed |= write_times(profiler, region->start_times, count, out);
-        failed |= write_times(profiler, region->end_times, count, out);
-        {
-            int32_t has_work = region->work != NULL ? 1 : 0;
-
-            failed |= fwrite(&has_work, sizeof(has_work), 1, out) != 1;
-            failed |= has_work &&
-                      fwrite(region->work, sizeof(double), (size_t)count, out) != (size_t)count;
-        }
+        failed |= fwrite(&merged.count, sizeof(merged.count), 1, out) != 1;
+        failed |= fwrite(merged.starts, sizeof(int64_t), count, out) != count;
+        failed |= fwrite(merged.ends, sizeof(int64_t), count, out) != count;
+        has_work = merged.work != NULL ? 1 : 0;
+        failed |= fwrite(&has_work, sizeof(has_work), 1, out) != 1;
+        failed |= has_work && fwrite(merged.work, sizeof(double), count, out) != count;
+        failed |= fwrite(merged.threads, sizeof(int32_t), count, out) != count;
+        export_free(&merged);
     }
 
     if (fclose(out) != 0) {
@@ -1682,7 +2316,9 @@ static int write_trace(sp_profiler *profiler)
     }
     if (failed) {
         fprintf(stderr, "scope_profiler: failed to write %s\n", path);
-        profiler->last_error = SP_ERR_IO;
+        if (sp_profiler_last_error(profiler) != SP_ERR_NO_MEMORY) {
+            set_error(profiler, SP_ERR_IO);
+        }
     }
     return failed;
 }
@@ -1695,8 +2331,10 @@ static int write_trace(sp_profiler *profiler)
 /* Write whichever format this profiler was configured for. */
 static int write_output(sp_profiler *profiler)
 {
+    pthread_mutex_lock(&profiler->lock);
     calibrate(profiler);
     profiler->rate_frozen = 1;
+    pthread_mutex_unlock(&profiler->lock);
 #ifdef SP_USE_HDF5
     if (profiler->format == SP_OUTPUT_HDF5) {
         return write_hdf5(profiler);
@@ -1729,21 +2367,39 @@ static uint64_t interrupted_ip(void *context)
 #endif
 }
 
-static void sample_handler(int signal_number, siginfo_t *info, void *context)
+static void sample_record(void *context)
 {
     sp_profiler *profiler = g_sampled;
+    pthread_t self;
+    sp_lane *lane = NULL;
     size_t slot;
     int depth;
+    int lanes;
+    int l;
     uint64_t ip;
 
-    (void)signal_number;
-    (void)info;
-    g_tick_count += 1;
+    SP_FETCH_ADD(g_tick_count, 1);
     if (profiler == NULL || g_samples == NULL) {
         return;
     }
-    depth = profiler->open_depth;
-    slot = g_sample_count;
+    /* The timer interrupts whichever thread is running; attribute the
+     * sample to that thread's innermost call. A scan of the lanes, not the
+     * thread-local cache: reading thread-local storage is not
+     * async-signal-safe in a shared library. */
+    self = pthread_self();
+    lanes = lane_count(profiler);
+    for (l = 0; l < lanes; ++l) {
+        if (pthread_equal(profiler->lanes[l]->thread, self) &&
+            SP_LOAD(profiler->lanes[l]->end_ns) < 0) {
+            lane = profiler->lanes[l];
+            break;
+        }
+    }
+    if (lane == NULL) {
+        return;
+    }
+    depth = lane->open_depth;
+    slot = SP_LOAD(g_sample_count);
     if (depth <= 0 || depth > SP_MAX_OPEN || slot >= SP_SAMPLE_CAPACITY) {
         return;
     }
@@ -1751,12 +2407,26 @@ static void sample_handler(int signal_number, siginfo_t *info, void *context)
     if (ip == 0) {
         return;
     }
-    if (profiler->open_stack[depth - 1] < 0) {
+    if (lane->open_stack[depth - 1] < 0) {
         return; /* a skipped (disabled or paused) call: not profiled */
     }
-    g_samples[slot].region = profiler->open_stack[depth - 1];
+    /* Two threads can be interrupted at once; claim the slot atomically. */
+    slot = SP_FETCH_ADD(g_sample_count, 1);
+    if (slot >= SP_SAMPLE_CAPACITY) {
+        return;
+    }
+    g_samples[slot].region = lane->open_stack[depth - 1];
     g_samples[slot].ip = ip;
-    g_sample_count = slot + 1;
+}
+
+static void sample_handler(int signal_number, siginfo_t *info, void *context)
+{
+    int saved_errno = errno; /* the interrupted code may be reading it */
+
+    (void)signal_number;
+    (void)info;
+    sample_record(context);
+    errno = saved_errno;
 }
 
 SP_IMPL_API int sp_profiler_stop_sampling(sp_profiler *profiler)
@@ -1818,14 +2488,6 @@ SP_IMPL_API int sp_profiler_start_sampling(sp_profiler *profiler, int hz)
     return SP_OK;
 }
 
-static int write_str(FILE *out, const char *text)
-{
-    int32_t length = (int32_t)strlen(text);
-
-    return fwrite(&length, sizeof(length), 1, out) != 1 ||
-           fwrite(text, 1, (size_t)length, out) != (size_t)length;
-}
-
 /* "<prefix>_rank<NNNNN>.sps": region names, the modules the samples fell in,
  * and the raw samples. Addresses are turned into lines afterwards, by
  * scope_profiler.native_samples, so nothing slow runs in the profiled
@@ -1840,13 +2502,15 @@ static int write_samples(sp_profiler *profiler)
     int32_t version = SP_SAMPLE_VERSION;
     int32_t rank = (int32_t)profiler->rank_id;
     int32_t hz = (int32_t)g_sample_hz_used;
-    int64_t ticks = (int64_t)g_tick_count;
+    int64_t ticks = (int64_t)SP_LOAD(g_tick_count);
     int32_t n_regions = (int32_t)profiler->n_regions;
     int32_t n_modules = 0;
     int32_t *module_of;
     const char **module_path = NULL;
     uint64_t *module_base = NULL;
-    int64_t n_samples = (int64_t)g_sample_count;
+    int64_t n_samples = (int64_t)g_sample_count < SP_SAMPLE_CAPACITY
+                            ? (int64_t)g_sample_count
+                            : SP_SAMPLE_CAPACITY;
     int64_t i;
     int32_t m;
     int failed = 0;
@@ -1907,11 +2571,11 @@ static int write_samples(sp_profiler *profiler)
     failed |= fwrite(&ticks, sizeof(ticks), 1, out) != 1;
     failed |= fwrite(&n_regions, sizeof(n_regions), 1, out) != 1;
     for (m = 0; m < n_regions && !failed; ++m) {
-        failed |= write_str(out, profiler->regions[m].name);
+        failed |= write_text(out, region_at(profiler, m)->name);
     }
     failed |= fwrite(&n_modules, sizeof(n_modules), 1, out) != 1;
     for (m = 0; m < n_modules && !failed; ++m) {
-        failed |= write_str(out, module_path[m]);
+        failed |= write_text(out, module_path[m]);
         failed |= fwrite(&module_base[m], sizeof(uint64_t), 1, out) != 1;
     }
     failed |= fwrite(&n_samples, sizeof(n_samples), 1, out) != 1;
@@ -1958,26 +2622,46 @@ SP_IMPL_API int sp_profiler_flush(sp_profiler *profiler)
     return write_output(profiler);
 }
 
+SP_IMPL_API int sp_set_thread_name(const char *name)
+{
+    return sp_profiler_set_thread_name(g_default, name);
+}
+
+SP_IMPL_API int sp_thread_index(void)
+{
+    return sp_profiler_thread_index(g_default);
+}
+
 SP_IMPL_API int sp_profiler_finalize(sp_profiler *profiler)
 {
+    int l;
     int i;
     int failed;
+    int open_calls = 0;
 
     if (profiler == NULL || !profiler->active) {
         return 0;
     }
 
-    for (i = 0; i < profiler->n_regions; ++i) {
-        if (profiler->regions[i].timed_depth != 0) {
-            fprintf(stderr,
-                    "scope_profiler: region '%s' still open at sp_finalize "
-                    "(depth %d); its last call(s) are dropped\n",
-                    profiler->regions[i].name, profiler->regions[i].timed_depth);
-            profiler->last_error = SP_ERR_OPEN_SCOPES;
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
+
+        for (i = 0; i < lane->n_records; ++i) {
+            if (lane->records[i].timed_depth != 0) {
+                fprintf(stderr,
+                        "scope_profiler: region '%s' still open at sp_finalize "
+                        "on %s (depth %d); its last call(s) are dropped\n",
+                        region_at(profiler, i)->name, lane->name,
+                        lane->records[i].timed_depth);
+                open_calls = 1;
+            }
         }
     }
 
     failed = write_output(profiler);
+    if (open_calls) {
+        set_error(profiler, SP_ERR_OPEN_SCOPES);
+    }
 
 #ifdef SP_HAVE_SAMPLING
     if (g_sampled == profiler) {
