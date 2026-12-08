@@ -779,7 +779,9 @@ def _import_fortran(argv):
     from scope_profiler.native_trace import (
         HDF5_SUFFIX,
         TRACE_SUFFIX,
+        apply_work_units,
         convert_traces,
+        parse_work_units,
     )
 
     parser = argparse.ArgumentParser(
@@ -816,24 +818,41 @@ def _import_fortran(argv):
         "whose Python side was profiled separately; region names must not clash",
     )
     parser.add_argument(
+        "--work-unit",
+        metavar="PATTERN=UNIT",
+        action="append",
+        default=[],
+        help="the unit of the work sp_work() reported in the regions whose names "
+        "match PATTERN (fnmatch), e.g. 'b4.*=cell'; repeatable, the first match wins",
+    )
+    parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
         help="do not print the summary table",
     )
     args = parser.parse_args(argv)
+    try:
+        work_units = parse_work_units(args.work_unit)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.merge is None:
-        path = convert_traces(args.inputs, args.output, label=args.label)
+        path = convert_traces(
+            args.inputs, args.output, label=args.label, work_units=work_units
+        )
     else:
         from scope_profiler.h5reader import read_h5
         from scope_profiler.native_trace import load_traces, write_results
         from scope_profiler.results import merge_results
 
+        native = load_traces(args.inputs)
+        # Only the imported regions: the merged profile's own keep their units.
+        apply_work_units(native, work_units)
         path = write_results(
             merge_results(
                 read_h5(args.merge),
-                load_traces(args.inputs),
+                native,
                 label=args.label,
                 file_path=args.output,
             ),

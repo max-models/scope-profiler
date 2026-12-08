@@ -17,6 +17,9 @@
   `{launch_id}` and `{label}` filled in), and with a case's `columns` the keys picked from
   these and from the `run_metadata.json` the program wrote (`application_metadata`), which is
   published only for the keys listed. Unlike a launch's `metadata`, `info` does not name the run.
+- `scope-profiler import-native --work-unit PATTERN=UNIT` (repeatable, fnmatch on region
+  names, the first match wins) gives the work `sp_work()` reported in native regions a unit,
+  the same `work_unit` the Python API writes; with `--merge` only the imported regions get it.
 - A catalogue case whose `executions` pattern matches nothing yet (a profiling case before its
   first upload) gets a page saying it has no runs yet, with its description, tags and code,
   listed as such on the index; `site --check` warns instead of failing. A `runs` path that

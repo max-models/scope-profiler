@@ -450,6 +450,17 @@ one counts towards neither the work nor its time. It returns
 explicit-context form. C++: `sp::work(amount)`. Both output formats carry the
 work, and `import-native` and `finalize(native_traces=...)` keep it.
 
+The amount has no unit. `import-native --work-unit PATTERN=UNIT` gives the work
+of the regions whose names match `PATTERN` (fnmatch) a unit, the same
+`work_unit` the Python API writes, so the native regions read like the Python
+ones in `inspect`, a catalogue and `diff --metric per_work`; repeat it for
+several patterns (the first match wins):
+
+```bash
+scope-profiler import-native traces/ -o profiling_data.h5 \
+    --work-unit 'b4.*=cell' --work-unit 'b6.*=marker'
+```
+
 ## Reset, statistics and flushing
 
 `sp_profiler_reset()` discards every recorded call and each region's
