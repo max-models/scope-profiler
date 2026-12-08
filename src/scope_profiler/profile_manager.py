@@ -378,29 +378,29 @@ class _ProfilingSession(ContextDecorator):
 
 
 class _WorkScope:
-    """A region entered inside a scope that reports its ``work`` (``region(..., work=n)``)."""
+    """A region whose calls report their ``work`` (``region(..., work=n)``).
 
-    __slots__ = ("_region", "_scope", "_values")
+    Only the region's own calls take it, not the regions called inside them.
+    """
+
+    __slots__ = ("_region", "_start", "_values")
 
     def __init__(self, region, values):
         self._region = region
         self._values = values
-        self._scope = None
+        self._start = 0
 
     def __enter__(self):
-        self._scope = ProfileManager.metadata(**self._values)
-        self._scope.__enter__()
-        try:
-            return self._region.__enter__()
-        except BaseException:
-            self._scope.__exit__(*sys.exc_info())
-            raise
+        self._start = perf_counter_ns()
+        return self._region.__enter__()
 
     def __exit__(self, *exc_info):
         try:
             return self._region.__exit__(*exc_info)
         finally:
-            self._scope.__exit__(None, None, None)
+            ProfileManager._record_work(
+                self._start, perf_counter_ns(), self._values, self._region.region_name
+            )
 
 
 class ProfileManager:
@@ -799,6 +799,15 @@ class ProfileManager:
         return object.__new__(isolated_cls)
 
     @classmethod
+    def _record_work(cls, start: int, end: int, values: dict, region_name: str):
+        """Attach ``values`` to the calls of ``region_name`` between ``start`` and ``end``.
+
+        Unlike :meth:`metadata`, the regions called inside do not take them.
+        """
+        if cls.is_active() and cls._config is not None:
+            cls._metadata_scopes.append((start, end, values, region_name))
+
+    @classmethod
     def _bind_decorated_region(
         cls,
         name: str,
@@ -1168,20 +1177,26 @@ class ProfileManager:
             recursive_override = recursive
 
             def invoke(*args, **kwargs):
+                if work is None or cls._config.aggregation_mode:
+                    return _invoke_values(args, kwargs)
+                # The work is this region's own: a scope that only its calls take,
+                # not the regions called inside it.
+                values = cls._work_values(
+                    work(*args, **kwargs) if callable(work) else work, work_unit
+                )
+                start = perf_counter_ns()
+                try:
+                    return _invoke_values(args, kwargs)
+                finally:
+                    cls._record_work(start, perf_counter_ns(), values, name)
+
+            def _invoke_values(args, kwargs):
                 if metadata is None:
                     values = {}
                 else:
                     values = (
                         metadata(*args, **kwargs) if callable(metadata) else metadata
                     )
-                if work is not None and not cls._config.aggregation_mode:
-                    values = {
-                        **values,
-                        **cls._work_values(
-                            work(*args, **kwargs) if callable(work) else work,
-                            work_unit,
-                        ),
-                    }
                 if not record_outcome:
                     return (
                         _bound[1](*args, **kwargs)
@@ -1686,7 +1701,11 @@ class ProfileManager:
             any_metadata = False
             for start, end in zip(starts, ends):
                 values = {}
-                for scope_start, scope_end, metadata in scopes:
+                for scope_start, scope_end, metadata, *region in scopes:
+                    # A scope with a region (the work of `profile(work=...)`) is
+                    # that region's only.
+                    if region and region[0] != name:
+                        continue
                     if int(start) >= scope_start and int(end) <= scope_end:
                         values.update(metadata)
                 rows.append(values)

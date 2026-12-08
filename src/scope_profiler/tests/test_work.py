@@ -229,3 +229,30 @@ def test_work_scope_closes_when_the_block_raises(tmp_path):
     assert results["fails"].work_totals[0] == 2
     assert results["after"].work_totals is None
     ProfileManager.reset()
+
+
+def test_work_is_the_region_s_own_not_that_of_regions_inside_it(tmp_path):
+    ProfileManager.reset()
+
+    @ProfileManager.profile("outer", work=lambda n: n, work_unit="cells")
+    def outer(n):
+        with ProfileManager.region("inner"):
+            pass
+        with ProfileManager.region("block", work=5, work_unit="markers"):
+            with ProfileManager.region("deepest"):
+                pass
+        with sp.metadata(tag="x"), ProfileManager.region("tagged"):
+            pass
+
+    path = tmp_path / "nested.h5"
+    ProfileManager.setup(file_path=str(path))
+    outer(33792)
+    outer(8)
+    ProfileManager.finalize(verbose=False)
+    results = read_h5(path)
+    assert results["outer"].work_totals[0] == 33792 + 8
+    assert results["outer"].work_totals[2] == "cells"
+    assert results["block"].work_totals[0] == 10
+    assert results["block"].work_totals[2] == "markers"
+    for name in ("inner", "deepest", "tagged"):
+        assert results[name].work_totals is None, name
