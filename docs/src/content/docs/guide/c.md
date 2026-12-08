@@ -256,7 +256,14 @@ void solve()
 macro its own lexical scope when two invocations would otherwise be on the
 same source line.
 
-Define `SP_DISABLE_PROFILING` for an uninstrumented build. All four macros then
+Each call site looks its region up once per profiler and keeps the handle in a
+function-local static, so a macro costs the same as an `sp::Scope` on a handle
+however many regions the program has. The name must therefore be the same
+string on every pass: a literal, `__func__`, or a string that outlives the
+call site. For a name built at run time use `SP_PROFILE_SCOPE_DYNAMIC(name)`,
+which looks it up on every pass.
+
+Define `SP_DISABLE_PROFILING` for an uninstrumented build. All the macros then
 expand to no-ops: their arguments are not evaluated, their strings are not
 retained, and no profiler symbol is referenced. The same source can therefore
 remain instrumented without linking scope-profiler:
@@ -331,6 +338,95 @@ target_link_libraries(simulation PRIVATE scope-profiler::cpp)
 
 The same targets work through `FetchContent_MakeAvailable(scope-profiler)`.
 See `examples/cmake/` for both the installed-package and FetchContent paths.
+
+## Hot loops
+
+A region inside a loop that runs millions of times costs time (one begin/end
+pair is about 35 ns with the cycle counter, see below) and memory (16 bytes
+per call). Four switches turn such regions off, from free to flexible:
+
+| Switch | Scope | Cost when off |
+| --- | --- | --- |
+| Detail level, `SP_PROFILE_SCOPE_L(3, ...)` | compile time, per call site | none: compiled out |
+| Tag, `SP_PROFILE_SCOPE_TAG("pic", ...)` | run time, every region with the tag | ~1 ns, no clock read |
+| `sp_set_region_enabled(region, 0)` | run time, one region | ~1 ns, no clock read |
+| `sp::Pause` / `sp_pause()` | run time, everything inside a block | ~1 ns, no clock read |
+
+A fifth keeps a region on but thins out what it stores:
+`sp_set_region_sampling(region, n)`.
+
+**Detail levels.** A scope of level 1, 2 or 3 is compiled in only when its
+level is at most `SP_PROFILE_LEVEL` (default 1). `SP_PROFILE_SCOPE` and
+`SP_PROFILE_FUNCTION` are level 1. Above the level a scope is compiled out as
+with `SP_DISABLE_PROFILING`:
+
+```cpp
+void deposit(Particles &p)
+{
+    SP_PROFILE_FUNCTION();                      // level 1: always compiled in
+    for (long i = 0; i < p.size(); ++i) {
+        SP_PROFILE_SCOPE_L(3, "deposit.particle");   // only with -DSP_PROFILE_LEVEL=3
+        deposit_one(p, i);
+    }
+}
+```
+
+**Tags.** A region with a tag is opt-in: it records nothing until the tag is
+enabled, with `sp_enable_tag("pic")` or the environment variable
+`SCOPE_PROFILER_ENABLE_TAGS=pic` (comma-separated, `*` for every tag). It is
+the variable the Python API reads for its library regions, so one switch turns
+on Python and C++ regions alike. `sp_disable_tag("pic")` turns them off again,
+also after `*`.
+
+```cpp
+SP_PROFILE_SCOPE_TAG("pic", "deposit.cell");             // C++
+int cell = SP_REGION_TAGGED("deposit.cell", "pic");      // C
+```
+
+**One region.** `sp_set_region_enabled(region, 0)` turns a region off, `1` on
+whatever its tag says, `-1` back to following its tag.
+
+**Pauses.** `sp::Pause` (or `SP_PROFILE_PAUSE()`, which compiles out with
+`SP_DISABLE_PROFILING`) stops every region of the profiler for the rest of the
+block, including the regions of library code the loop calls:
+
+```cpp
+{
+    sp::Pause quiet;
+    for (long i = 0; i < n; ++i) {
+        library_step(i);        // its regions record nothing
+    }
+}
+```
+
+`sp_pause()`/`sp_resume()` (`sp_profiler_pause`/`sp_profiler_resume`) do the
+same in C, and nest. Switching a region off or pausing never breaks the
+pairing of `sp_begin`/`sp_end`: a call opened while on is closed and timed
+normally, and one opened while off records nothing even if it ends later.
+
+**Sampling.** `sp_set_region_sampling(region, n)` keeps the start and end of
+the first call and then one in every `n` as events; `0` keeps none. Every call
+is still timed, so the call count, total, minimum, maximum, mean and spread
+stay exact, while memory drops by a factor `n`. `inspect`, reports and
+`import-native` show the exact statistics; the timeline and the call graph show
+the kept calls, so the time of the others stays in the exclusive time of the
+region around them, and percentiles are not available.
+
+```c
+int hot = sp_region("deposit.particle");
+sp_set_region_sampling(hot, 0);     /* statistics only, no events */
+```
+
+**What the profiler costs.** The first file written measures one begin/end
+pair on the machine and stores it (`profiler_overhead_ns`). `scope-profiler
+inspect` then estimates the profiler's share of the run and flags the regions
+whose calls are shorter than 20 pairs, or whose pairs add more than 1% of the
+wall clock to the regions around them:
+
+```text
+Profiler overhead: 34.0 ns per begin/end pair, 30002 calls, ~0.00102 s per rank (76% of the wall clock)
+  ! deposit.particle: calls of 20 ns average are under 20x the overhead; its 10000 calls add ~0.00034 s to the regions around it
+```
 
 ## Time per unit of work
 
@@ -548,17 +644,28 @@ The macOS case is worth knowing about if you ever vendor this file: defining
 implementation therefore defines `_DARWIN_C_SOURCE` on Apple platforms and
 `_POSIX_C_SOURCE` elsewhere — for opposite reasons on each.
 
+Regions themselves are timed with the CPU's cycle counter where it ticks at a
+constant rate (x86-64 with an invariant TSC, AArch64): it is read in a few
+nanoseconds instead of the ~20 ns `clock_gettime()` takes. The ticks are
+converted to that same OS clock when the file is written, against a line
+through two clock readings at least 10 ms apart, so the regions stay on
+Python's timeline. `sp_uses_cycle_counter()` reports which clock is in use;
+`SCOPE_PROFILER_NATIVE_CLOCK=os` (or compiling with `SP_NO_TSC`) keeps the OS
+clock. `sp_now_ns()` always reads the OS clock.
+
 ## The trace format
 
 This is the `.spt` fallback format; a build with HDF5 writes the schema
 described in [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) instead. Compatible with the Fortran
 API's; see [Profiling Fortran code](/scope-profiler/guide/fortran/) for the shared layout.
-16 bytes per recorded call, the same as the Python side. The C and Fortran
-APIs write format version 3: version 2 added an optional source file and line
-per region (empty when a region was registered with `sp_region()` rather than
-`sp_region_at()`), version 3 the work of each call (`sp_work()`), 8 more bytes
-per call for the regions that report it. Version-1 traces have no source
-fields. Every version remains readable from the same trace directory, so a
+16 bytes per recorded call, the same as the Python side. The C API writes
+format version 4, the Fortran API version 3: version 2 added an optional source
+file and line per region (empty when a region was registered with
+`sp_region()` rather than `sp_region_at()`), version 3 the work of each call
+(`sp_work()`), 8 more bytes per call for the regions that report it, version 4
+each region's tag and exact statistics (96 bytes per region, so a sampled
+region reports every call) and the profiler's cost per begin/end pair.
+Version-1 traces have no source fields. Every version remains readable from the same trace directory, so a
 mixed C/Fortran run still merges into one profile.
 
 ## Line-level sampling

@@ -310,6 +310,27 @@ def _read_lane_tables(h5file) -> tuple[dict, dict]:
     return by_rank(threads, "threads", 0), by_rank(tasks, "tasks", 1)
 
 
+def _summary_aggregate(summary_statistics, row: int, count: int) -> dict:
+    """Return one summary row as the ``aggregate`` dict a Region stores.
+
+    Exclusive time is not part of the row; it defaults to the total, which is
+    exact for a region with no children.
+    """
+    aggregate = {
+        "count": count,
+        **{
+            field: (
+                float(summary_statistics[field][row])
+                if field in {"mean", "m2"}
+                else int(summary_statistics[field][row])
+            )
+            for field in summary_statistics.dtype.names
+        },
+    }
+    aggregate["exclusive"] = aggregate["total"]
+    return aggregate
+
+
 def _read_columnar_regions(h5file) -> tuple[dict, list[str], dict]:
     """Read schema-2 shared event columns into the existing Region API.
 
@@ -338,6 +359,15 @@ def _read_columnar_regions(h5file) -> tuple[dict, list[str], dict]:
     # way the reader falls back to reconstructing the nesting on demand.
     totals_column = (
         index["exclusive_totals"][()] if "exclusive_totals" in index else None
+    )
+    # Present only in files where some region kept fewer events than calls
+    # (native timeline sampling); such a row's summary holds the exact
+    # statistics of every call.
+    call_counts = index["call_counts"][()] if "call_counts" in index else None
+    summary_column = (
+        index[_SUMMARY_DATASET][()]
+        if call_counts is not None and _SUMMARY_DATASET in index
+        else None
     )
 
     # Schema 3 stores each run's start gaps and durations rather than absolute
@@ -395,9 +425,19 @@ def _read_columnar_regions(h5file) -> tuple[dict, list[str], dict]:
         if not event_metadata:
             event_metadata = None
         source_line = int(source_lines[row])
+        aggregate = None
+        if (
+            call_counts is not None
+            and summary_column is not None
+            and int(call_counts[row]) != int(counts[row])
+        ):
+            aggregate = _summary_aggregate(summary_column, row, int(call_counts[row]))
+            if totals_column is not None and totals_column[row] >= 0:
+                aggregate["exclusive"] = int(totals_column[row])
         per_region[name][rank] = Region(
             row_starts,
             row_ends,
+            aggregate=aggregate,
             gpu_durations=gpu_durations,
             call_ids=call_ids,
             parent_ids=parent_ids,
@@ -746,7 +786,11 @@ def load_h5_summary(
 
             region_ids = all_region_ids[selected_rows]
             row_ranks = all_ranks[selected_rows]
-            counts = read_selected("event_counts")
+            counts = (
+                read_selected("call_counts")
+                if "call_counts" in index
+                else read_selected("event_counts")
+            )
             source_lines = read_selected("source_lines")
             source_files = read_selected("source_files")
             source_texts = read_selected("source_texts")

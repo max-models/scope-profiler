@@ -108,6 +108,34 @@ def _timing_summary(arrays) -> dict:
     }
 
 
+def _sampled_summary(stats: dict) -> dict:
+    """Return the summary row of a region that kept only some calls as events.
+
+    ``stats`` holds the exact statistics of every call (see
+    :attr:`RankPayload.call_stats
+    <scope_profiler.profile_manager.RankPayload.call_stats>`); fields it lacks
+    are zero, as for an empty row.
+    """
+    summary = {
+        "count": int(stats.get("count", 0)),
+        "gpu_count": 0,
+        "gpu_total": 0,
+    }
+    for field in (
+        "total",
+        "minimum",
+        "maximum",
+        "first",
+        "last",
+        "start_minimum",
+        "end_maximum",
+    ):
+        summary[field] = int(stats.get(field, 0))
+    summary["mean"] = float(stats.get("mean", 0.0))
+    summary["m2"] = float(stats.get("m2", 0.0))
+    return summary
+
+
 def _summary_records(summaries) -> np.ndarray:
     """Pack timing summaries into the index's compound dataset dtype."""
     records = np.empty(len(summaries), dtype=_SUMMARY_DTYPE)
@@ -217,7 +245,7 @@ def dataset_storage_options(
 #: Datasets at or below this many bytes of payload are stored contiguously
 #: rather than chunked when the file is closed. Chunked storage costs a full
 #: chunk plus a chunk-index B-tree per dataset the moment its first element is
-#: written - measured at ~10 KiB per dataset, against ~0.15 KiB contiguous --
+#: written - measured at ~10 KiB per dataset, against ~0.15 KiB contiguous -
 #: so a one-region profile paid ~190 KiB to store a few hundred bytes. Above
 #: this size the chunk overhead is negligible and chunking is what makes
 #: partial reads and compression possible, so it is left alone.
@@ -482,7 +510,7 @@ def initialize_columnar_layout(
 # Per-call columns only some runs record. Each is created the first time a
 # rank supplies it and back-filled for the ranks already in the file, exactly
 # like gpu_durations: a column that is absent means "this run did not record
-# it", never "these events had no value". That distinction is load-bearing --
+# it", never "these events had no value". That distinction is load-bearing -
 # ProfilingResults.call_graph switches on whether call_ids is present, and
 # reconstructs the nesting from the timestamps when it is not.
 #
@@ -846,7 +874,13 @@ def append_columnar_rank(
 
     resolved_sources = [sources.get(name, ("", -1, "")) for name in names]
     exclusive_totals = payload.exclusive_totals or {}
-    summaries = [_timing_summary(payload.regions[name]) for name in names]
+    call_stats = getattr(payload, "call_stats", None) or {}
+    summaries = [
+        _sampled_summary(call_stats[name])
+        if name in call_stats
+        else _timing_summary(payload.regions[name])
+        for name in names
+    ]
     index = h5file["rank_region_index"]
     if "exclusive_totals" not in index:
         # A file this process did not create, from a version that predates the
@@ -892,6 +926,18 @@ def append_columnar_rank(
             dtype=_SUMMARY_DTYPE,
         )
     _append(index["summary_statistics"], _summary_records(summaries))
+    if call_stats and "call_counts" not in index:
+        # Rows written before the first sampled region had every call as an
+        # event: their call count is their event count.
+        earlier = index["event_counts"][: len(index["ranks"]) - len(names)]
+        index.create_dataset(
+            "call_counts",
+            data=np.asarray(earlier, dtype=np.uint64),
+            maxshape=(None,),
+            chunks=True,
+        )
+    if "call_counts" in index:
+        _append(index["call_counts"], [summary["count"] for summary in summaries])
     return True
 
 

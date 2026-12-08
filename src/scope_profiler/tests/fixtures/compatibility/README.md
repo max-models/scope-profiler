@@ -14,3 +14,8 @@ version changes.
 All fixtures describe rank 0 and one region named `solve`, with starts
 `[10, 20, 40]`, ends `[15, 33, 55]`, source line 7 where the format supports
 it, and the tag `golden` where supported.
+
+`native-v3.spt` adds the work of each call (2, none, 4), and `native-v4.spt`
+what version 4 stores: the measured cost of one
+begin/end pair (25.5 ns) and, for `solve`, its exact statistics for five
+calls (total 50 ns) of which timeline sampling kept the three events above.

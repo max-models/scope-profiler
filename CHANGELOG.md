@@ -3,6 +3,25 @@
 ## Unreleased
 ### Added
 
+- Hot loops in C and C++: detail levels (`SP_PROFILE_SCOPE_L(3, ...)`, compiled out above
+  `SP_PROFILE_LEVEL`, default 1), opt-in tags (`SP_PROFILE_SCOPE_TAG`, `sp_region_tagged`,
+  `sp_enable_tag`, and `SCOPE_PROFILER_ENABLE_TAGS` as for Python), one region on or off
+  (`sp_set_region_enabled`), pauses (`sp::Pause`, `SP_PROFILE_PAUSE()`, `sp_pause`/`sp_resume`)
+  and timeline sampling (`sp_set_region_sampling`: one call in n kept as an event, or none, with
+  exact statistics for every call). A switched-off region costs about 1 ns and reads no clock.
+- The C++ macros look a region up once per call site and profiler instead of on every pass
+  (158 ns to about 45 ns per scope with 50 regions registered); `SP_PROFILE_SCOPE_DYNAMIC` keeps
+  the lookup for names built at run time.
+- Native regions are timed with the CPU's cycle counter where it is invariant (x86-64,
+  AArch64) and converted to the OS clock on output (about 35 ns per begin/end pair instead of
+  65 ns); `SCOPE_PROFILER_NATIVE_CLOCK=os` or `SP_NO_TSC` keeps the OS clock.
+- The native profiler measures its own cost per begin/end pair and stores it
+  (`profiler_overhead_ns`); `inspect` estimates the profiler's share of the run and flags
+  regions too short or too frequent to time accurately.
+- Trace format version 4 (C API) adds each region's tag, exact statistics and that cost;
+  versions 1 to 3 stay readable. HDF5 files gain an optional `call_counts` column for regions
+  that kept fewer events than calls, and the C HDF5 output stores region tags.
+
 - `current_timings` also returns each region's `exclusive` time (its own, without the regions
   called inside it), so a live view can stack the regions into a breakdown of each step. In
   `aggregation_mode` it comes from the running aggregates at a constant cost per read;

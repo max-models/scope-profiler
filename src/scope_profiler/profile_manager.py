@@ -169,6 +169,8 @@ class RankPayload(NamedTuple):
     aggregate_stats: dict | None = None
 
     lanes: dict | None = None
+
+    call_stats: dict | None = None
     """Region name -> timing arrays, in nanoseconds.
 
     Values are ``(start_times, end_times)`` for CPU timing only, or
@@ -207,6 +209,12 @@ class RankPayload(NamedTuple):
     or None when the run did not track threads. The per-call ``thread_ids``
     and ``task_ids`` columns index into these.
     """
+    """Region name -> exact statistics of a region that kept only some of its
+    calls as events (a native region with timeline sampling): ``count``,
+    ``total``, ``minimum``, ``maximum``, ``first``, ``last``,
+    ``start_minimum``, ``end_maximum``, ``mean``, ``m2``, in nanoseconds.
+    Written to the summary row and the ``call_counts`` column instead of
+    statistics computed from the events."""
 
 
 class _LifecycleState(Enum):
@@ -356,7 +364,7 @@ class _ProfilingSession(ContextDecorator):
                 )
             finally:
                 # The session is the profiling window, so its end is where
-                # the thread, asyncio and greenlet hooks come out again --
+                # the thread, asyncio and greenlet hooks come out again -
                 # setup() installed them, and leaving them behind would have
                 # a later, unrelated event loop still feeding a finished run.
                 # (setup()/finalize() used directly instead keep them until
@@ -474,7 +482,7 @@ class ProfileManager:
             The per-rank entries are sorted by rank: payloads arrive in
             whatever order the ranks send them, and pooled statistics sum the
             per-rank arrays in dict order, so leaving arrival order in place
-            would make averages differ in their last bits from run to run --
+            would make averages differ in their last bits from run to run -
             and from the file, which is read back in rank order.
             """
             from scope_profiler.mpi_region import MPIRegion
@@ -2808,7 +2816,7 @@ class ProfileManager:
             Path to the output profiling data file (default: "profiling_data.h5").
         label : str or None, optional
             Short name for this run (default: None, i.e. the output file's
-            stem). Post-processing uses it wherever a run has to be named --
+            stem). Post-processing uses it wherever a run has to be named -
             chart legends, the summary heading, ``scope-profiler inspect``,
             the JSON statistics - which is what makes several runs
             distinguishable when they are compared::
