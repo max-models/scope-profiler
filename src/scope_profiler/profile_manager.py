@@ -377,6 +377,32 @@ class _ProfilingSession(ContextDecorator):
         return False
 
 
+class _WorkScope:
+    """A region entered inside a scope that reports its ``work`` (``region(..., work=n)``)."""
+
+    __slots__ = ("_region", "_scope", "_values")
+
+    def __init__(self, region, values):
+        self._region = region
+        self._values = values
+        self._scope = None
+
+    def __enter__(self):
+        self._scope = ProfileManager.metadata(**self._values)
+        self._scope.__enter__()
+        try:
+            return self._region.__enter__()
+        except BaseException:
+            self._scope.__exit__(*sys.exc_info())
+            raise
+
+    def __exit__(self, *exc_info):
+        try:
+            return self._region.__exit__(*exc_info)
+        finally:
+            self._scope.__exit__(None, None, None)
+
+
 class ProfileManager:
     """Manage and track a set of profiling regions.
 
@@ -612,11 +638,32 @@ class ProfileManager:
         return not opt_in.isdisjoint(cls._enabled_tags)
 
     @classmethod
+    def _records_work(cls, region) -> bool:
+        """Whether a call of ``region`` is recorded with per-call metadata."""
+        return (
+            not isinstance(region, DisabledProfileRegion)
+            and cls.is_active()
+            and not cls._config.aggregation_mode
+        )
+
+    @staticmethod
+    def _work_values(amount, unit) -> dict:
+        """The ``work`` (and ``work_unit``) metadata of a call; ``amount`` must be a number."""
+        if isinstance(amount, bool) or not isinstance(amount, (int, float, np.number)):
+            raise TypeError(f"work must be a number, got {type(amount).__name__}")
+        values = {"work": float(amount) if isinstance(amount, np.number) else amount}
+        if unit is not None:
+            values["work_unit"] = str(unit)
+        return values
+
+    @classmethod
     def region(
         cls,
         region_name,
         functions=None,
         tags=None,
+        work=None,
+        work_unit=None,
     ) -> BaseProfileRegion:
         """
         Get the profiling region named ``region_name``, creating it if needed.
@@ -645,10 +692,19 @@ class ProfileManager:
             name with a different non-None tag set raises ``ValueError``. A
             region carrying a tag registered with :meth:`register_opt_in_tag`
             is disabled unless the run enables that tag.
+        work : float, optional
+            The work of each call of the block, for time per unit of work
+            (as :meth:`work`, but only this region's calls report it). Used
+            only when the call is recorded: while the region is disabled or
+            the profiler inactive, and in aggregation mode, the region is
+            returned as it is.
+        work_unit : str, optional
+            The name of the unit of ``work``.
 
         Returns
         -------
-        ProfileRegion : The ProfileRegion instance.
+        ProfileRegion : The ProfileRegion instance (a scope that reports
+            ``work`` around it when ``work`` is given and recorded).
 
         Notes
         -----
@@ -693,6 +749,8 @@ class ProfileManager:
         if functions is not None:
             for func in functions:
                 region.add_function(func)
+        if work is not None and cls._records_work(region):
+            return _WorkScope(region, cls._work_values(work, work_unit))
         return region
 
     #: Original name for :meth:`region`, kept so existing instrumentation
@@ -1033,6 +1091,8 @@ class ProfileManager:
         metadata=None,
         record_outcome: bool = False,
         tags: Iterable[str] | None = None,
+        work: float | Callable[..., float] | None = None,
+        work_unit: str | None = None,
     ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
 
     @classmethod
@@ -1043,6 +1103,8 @@ class ProfileManager:
         metadata=None,
         record_outcome=False,
         tags=None,
+        work=None,
+        work_unit=None,
     ):
         """
         Decorator factory for profiling a function.
@@ -1066,6 +1128,17 @@ class ProfileManager:
             Labels persisted with the region, as for :meth:`region`. An
             opt-in tag (see :meth:`register_opt_in_tag`) leaves the function
             unprofiled unless the run enables it.
+        work : float or callable, optional
+            The work each call does, for time per unit of work (as
+            :meth:`work`): a number, or a callable that receives the decorated
+            function's ``(*args, **kwargs)`` and returns one, e.g.
+            ``work=lambda self, x: len(x)``. It is evaluated only when the call
+            is recorded (the region enabled, its opt-in tag on, the profiler
+            active), so a library can declare it at no cost while its tag is
+            off. In aggregation mode, which keeps no per-call data, it is
+            skipped.
+        work_unit : str, optional
+            The name of the unit of ``work``, e.g. ``"cells"``.
 
         Returns
         -------
@@ -1101,6 +1174,14 @@ class ProfileManager:
                     values = (
                         metadata(*args, **kwargs) if callable(metadata) else metadata
                     )
+                if work is not None and not cls._config.aggregation_mode:
+                    values = {
+                        **values,
+                        **cls._work_values(
+                            work(*args, **kwargs) if callable(work) else work,
+                            work_unit,
+                        ),
+                    }
                 if not record_outcome:
                     return (
                         _bound[1](*args, **kwargs)

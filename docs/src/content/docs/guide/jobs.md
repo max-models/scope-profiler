@@ -57,6 +57,22 @@ relative to the TOML file. A variant's `args` come before the launch's own,
 its `env` and `metadata` are merged into the case's, and its key is appended
 to the label.
 
+A launch's `metadata` sets its runs apart: a catalogue names a run after its
+values (`np4 · gpu`). Facts about a run that do not set it apart, such as the
+mesh of a weak-scaling run, go into `info`, which a catalogue shows as columns
+of the runs table; its strings may hold `{ntasks}`, `{nodes}`, `{launch_id}`
+and `{label}`, and a value that is then only a number is stored as one:
+
+```toml
+[[launch]]
+ntasks = [1, 8, 64]
+info = { cells_per_rank = "64^3", ranks = "{ntasks}" }
+```
+
+What only the program knows (patches, load imbalance) it writes into a
+`run_metadata.json` in its run directory; a catalogue shows the keys a case
+lists in `columns` (see [`scope-profiler site`](/scope-profiler/reference/cli/#scope-profiler-site)).
+
 ## A case in Python
 
 When the launches need logic (rank counts that depend on the problem size,
@@ -176,7 +192,8 @@ _profiling_jobs/
 `case_metadata.json` records the case (label, description, your
 `metadata`), the git commit, branch and dirty state of the profiled
 checkout, the Python environment (`pip freeze`), the scheduler and cluster
-preset. `run_metadata.json` records the launch (ranks, nodes, args, env),
+preset. `run_metadata.json` records the launch (ranks, nodes, args, env,
+`metadata` and `info`),
 the job script exactly as submitted, the SLURM job id and final state, the
 packaged files and, under `application_metadata`, the `run_metadata.json`
 the program itself may have written into its run directory. A run that left

@@ -81,7 +81,8 @@ class LibraryProfiler:
         tags : iterable of str, optional
             Further tags, besides the library's own.
         **kwargs
-            ``recursive``, ``metadata`` and ``record_outcome``, passed on to
+            ``recursive``, ``metadata``, ``record_outcome``, ``work`` and
+            ``work_unit``, passed on to
             :meth:`ProfileManager.profile`.
 
         Returns
@@ -104,6 +105,8 @@ class LibraryProfiler:
         *,
         tags: Iterable[str] | None = None,
         functions=None,
+        work: float | None = None,
+        work_unit: str | None = None,
     ):
         """Return the library region ``"<tag>.<region_name>"`` as a context manager.
 
@@ -118,6 +121,11 @@ class LibraryProfiler:
             Further tags, besides the library's own.
         functions : list of callable, optional
             Functions to line-profile, as for :meth:`ProfileManager.region`.
+        work : float, optional
+            The work of each call, reported only while the region records (as
+            for :meth:`ProfileManager.region`).
+        work_unit : str, optional
+            The name of the unit of ``work``.
 
         Returns
         -------
@@ -125,7 +133,11 @@ class LibraryProfiler:
             The region.
         """
         return ProfileManager.region(
-            self.name(region_name), functions=functions, tags=self._tags(tags)
+            self.name(region_name),
+            functions=functions,
+            tags=self._tags(tags),
+            work=work,
+            work_unit=work_unit,
         )
 
     def __repr__(self) -> str:

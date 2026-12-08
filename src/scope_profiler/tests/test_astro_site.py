@@ -1118,6 +1118,8 @@ def _jobs_package(
     variants=None,
     failed=(),
     scale=1,
+    run_info=None,
+    application=None,
     **extra,
 ):
     """A case folder as ``scope-profiler jobs`` packages it: run01/profiling_data.h5, ..."""
@@ -1130,9 +1132,12 @@ def _jobs_package(
             _write_scaled(run / f"np{count}.h5", count, scale)
         (run / f"np{count}.h5").rename(run / "profiling_data.h5")
         launch = {} if variants is None else {"backend": variants[index - 1]}
-        (run / "run_metadata.json").write_text(
-            json.dumps({"launch_id": index, "ntasks": count, "metadata": launch})
-        )
+        record = {"launch_id": index, "ntasks": count, "metadata": launch}
+        if run_info is not None:
+            record["info"] = run_info[index - 1]
+        if application is not None:
+            record["application_metadata"] = application[index - 1]
+        (run / "run_metadata.json").write_text(json.dumps(record))
         runs.append({"launch_id": index, "ntasks": count, "state": "COMPLETED"})
     for offset, (count, state) in enumerate(failed, start=len(ranks) + 1):
         runs.append(
@@ -1551,3 +1556,169 @@ def test_an_execution_cannot_be_called_compare(tmp_path):
     )
     with pytest.raises(SiteError, match="cannot be called 'compare'"):
         build_site(load_manifest(_manifest(tmp_path, text)), tmp_path / "docs")
+
+
+def test_launch_info_is_a_column_of_the_runs_tables(tmp_path):
+    for stamp, commit in (
+        ("2026-11-16T22:00:00+00:00", "aaaa1111"),
+        ("2026-11-17T22:00:00+00:00", "bbbb2222"),
+    ):
+        _jobs_package(
+            tmp_path / "heat",
+            stamp,
+            commit,
+            run_info=[{"cells": 64, "levels": 2}, {"cells": 128, "levels": 2}],
+        )
+    out = tmp_path / "docs"
+    case = load_manifest(_manifest(tmp_path, JOBS_CASE)).cases[0]
+    # The facts do not name the runs: that is what launch metadata is for.
+    assert _labels(case, case.executions[-1]) == ["np1", "np2"]
+
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), out)
+
+    runs = _data(out, "heat.data.json")["report"]["runs"]
+    assert runs["info_columns"] == ["cells", "levels"]
+    assert [row["info"] for row in runs["rows"]] == [["64", "2"], ["128", "2"]]
+    compare = _data(out, "heat", "compare.data.json")["report"]["runs"]
+    assert compare["info_columns"] == ["cells", "levels"]
+    assert len(compare["rows"]) == 4
+    run_pages = sorted((out / CONTENT / "heat").glob("*/np2.data.json"))
+    if not run_pages:
+        run_pages = sorted((out / CONTENT / "heat").glob("np2.data.json"))
+    metadata = _strict_json(run_pages[-1].read_text())["report"]["metadata"]
+    assert ["cells", "128"] in metadata
+
+
+def test_columns_publish_only_the_listed_program_metadata(tmp_path):
+    _jobs_package(
+        tmp_path / "heat",
+        "2026-11-16T22:00:00+00:00",
+        "aaaa1111",
+        run_info=[{"levels": 2}, {"levels": 3}],
+        application=[
+            {"patches": 25, "secret_path": "/home/secret", "nested": {"a": 1}},
+            {"patches": 40, "refined_cells": 18000, "secret_path": "/home/secret"},
+        ],
+    )
+    out = tmp_path / "docs"
+    build_site(load_manifest(_manifest(tmp_path, JOBS_CASE)), out)
+    runs = _data(out, "heat.data.json")["report"]["runs"]
+    assert runs["info_columns"] == ["levels"]
+
+    listed = (
+        JOBS_CASE + "    columns: [refined_cells, patches, levels, nested, absent]\n"
+    )
+    build_site(load_manifest(_manifest(tmp_path, listed)), out)
+    text = (out / CONTENT / "heat.data.json").read_text()
+    assert "secret" not in text
+    runs = _strict_json(text)["report"]["runs"]
+    assert runs["info_columns"] == ["refined_cells", "patches", "levels"]
+    assert [row["info"] for row in runs["rows"]] == [
+        [None, "25", "2"],
+        ["18000", "40", "3"],
+    ]
+
+
+def test_manifest_runs_carry_info(tmp_path):
+    _write_profiles(tmp_path / "data")
+    text = """
+cases:
+  - title: Poisson
+    runs:
+      - {path: data/np1.h5, info: {grid: 64^3}}
+      - {path: "data/np[24].h5", info: {grid: 128^3, smoother: jacobi}}
+"""
+    out = tmp_path / "docs"
+    manifest = load_manifest(_manifest(tmp_path, text))
+    assert manifest.cases[0].runs[1].info == (("grid", "128^3"), ("smoother", "jacobi"))
+    build_site(manifest, out)
+    runs = _data(out, "poisson.data.json")["report"]["runs"]
+    assert runs["info_columns"] == ["grid", "smoother"]
+    assert [row["info"] for row in runs["rows"]] == [
+        ["64^3", None],
+        ["128^3", "jacobi"],
+        ["128^3", "jacobi"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("snippet", "message"),
+    [
+        (
+            "    runs:\n      - {path: data/np1.h5, info: {grid: [1, 2]}}\n",
+            "single value",
+        ),
+        ("    runs:\n      - {path: data/np1.h5, info: [1]}\n", "info"),
+        ("    columns: cells\n    runs: [data/np1.h5]\n", "columns must be a list"),
+    ],
+)
+def test_run_info_and_columns_are_checked(tmp_path, snippet, message):
+    _write_profiles(tmp_path / "data", ranks=(1,))
+    text = "cases:\n  - title: Poisson\n" + snippet
+    with pytest.raises(SiteError, match=message):
+        load_manifest(_manifest(tmp_path, text))
+
+
+def test_site_init_scaffolds_a_profiling_section(tmp_path, capsys):
+    repo = tmp_path / "mycode"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / ".gitignore").write_text("node_modules/\n")
+    (repo / "Makefile").write_text("help:\n\techo\n")
+
+    assert cli_main(["site", "init", str(repo), "--case", "heat_strong"]) == 0
+
+    out = capsys.readouterr().out
+    profiling = repo / "profiling"
+    manifest = (profiling / "profiling.yaml").read_text()
+    assert 'base: "/mycode"' in manifest
+    assert (
+        'path: "data/mycode/heat_strong/{execution}/run*/profiling_data.h5"' in manifest
+    )
+    assert "sparse-checkout set mycode" in (profiling / "fetch_data.sh").read_text()
+    assert (profiling / "fetch_data.sh").stat().st_mode & 0o111
+    case = (profiling / "heat_strong.toml").read_text()
+    assert 'path = "mycode/{label}"' in case
+    assert "profiling-catalog.git" in case
+    compile((profiling / "heat_strong.py").read_text(), "heat_strong.py", "exec")
+    gitignore = (repo / "docs" / ".gitignore").read_text()
+    assert gitignore.startswith("node_modules/\n")
+    assert "src/content/docs/profiling/" in gitignore
+    assert "src/components/scope-profiler/" in gitignore
+    assert "\nprofiling:" in (repo / "Makefile").read_text()
+    assert "astro.config.mjs" in out
+    assert "npm install @scope-profiler/plotly plotly.js-dist-min" in out
+    assert "pre-build: make profiling" in out
+
+    # The manifest it wrote is a valid one, once the runs are there.
+    _jobs_package(
+        profiling / "data" / "mycode" / "heat_strong",
+        "2026-11-16T22:00:00+00:00",
+        "aaaa1111",
+    )
+    assert len(load_manifest(profiling / "profiling.yaml").cases) == 1
+
+    # A second run keeps every file.
+    (profiling / "profiling.yaml").write_text("mine\n")
+    assert cli_main(["site", "init", str(repo), "--case", "heat_strong"]) == 0
+    assert (profiling / "profiling.yaml").read_text() == "mine\n"
+    assert "kept" in capsys.readouterr().out
+    assert (repo / "Makefile").read_text().count("\nprofiling:") == 1
+
+
+def test_site_init_without_docs_or_makefile_prints_them(tmp_path, capsys):
+    from scope_profiler.site_init import init_section
+
+    result = init_section(tmp_path / "bare", code="bare", section="perf", base="")
+    where = [name for name, _ in result.snippets]
+    assert "docs/.gitignore" in where
+    assert "Makefile" in where
+    manifest = (tmp_path / "bare" / "profiling" / "profiling.yaml").read_text()
+    assert 'base: ""' in manifest
+    with pytest.raises(ValueError, match="code name"):
+        init_section(tmp_path, code="my code")
+    with pytest.raises(ValueError, match="case label"):
+        init_section(tmp_path, code="ok", case="a/b")
+    with pytest.raises(ValueError, match="section"):
+        init_section(tmp_path, code="ok", section="Perf")
+    with pytest.raises(SystemExit):
+        cli_main(["site", "init", str(tmp_path), "--code", "bad name"])

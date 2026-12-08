@@ -3,6 +3,21 @@
 ## Unreleased
 ### Added
 
+- `work=` and `work_unit=` on `sp.profile` (a number, or a callable of the decorated
+  function's arguments) and on `sp.region` (a number), also through `sp.library`: only that
+  region's calls report the work, and only when they are recorded, so a library can declare it
+  at no cost while its opt-in tag is off; in `aggregation_mode` it is skipped instead of
+  raising.
+- `scope-profiler site init` scaffolds a code's Profiling section: `profiling/profiling.yaml`,
+  `profiling/fetch_data.sh`, an example case and its jobs case file, the generated directories
+  in `docs/.gitignore` and a `profiling` Makefile target, without overwriting a file; it prints
+  the sidebar, workflow, npm and Python snippets it cannot edit safely.
+- Facts about a run as columns of a catalogue's runs table: a run's `info` in the manifest, the
+  `info` of a profiling job's launch (`[[launch]] info = {...}`, with `{ntasks}`, `{nodes}`,
+  `{launch_id}` and `{label}` filled in), and with a case's `columns` the keys picked from
+  these and from the `run_metadata.json` the program wrote (`application_metadata`), which is
+  published only for the keys listed. Unlike a launch's `metadata`, `info` does not name the run.
+
 - Hot loops in C and C++: detail levels (`SP_PROFILE_SCOPE_L(3, ...)`, compiled out above
   `SP_PROFILE_LEVEL`, default 1), opt-in tags (`SP_PROFILE_SCOPE_TAG`, `sp_region_tagged`,
   `sp_enable_tag`, and `SCOPE_PROFILER_ENABLE_TAGS` as for Python), one region on or off
