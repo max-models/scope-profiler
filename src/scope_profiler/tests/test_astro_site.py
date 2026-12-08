@@ -1392,7 +1392,6 @@ def test_runs_with_the_same_file_name_are_told_apart_by_their_directory(tmp_path
     [
         ("data/np*.h5", "must contain {execution} once"),
         ("data/{execution}x/np*.h5", "whole directory name"),
-        ("nothing/{execution}/np*.h5", "no directory matches"),
     ],
 )
 def test_a_bad_execution_pattern_is_refused(tmp_path, path, message):
@@ -1722,3 +1721,70 @@ def test_site_init_without_docs_or_makefile_prints_them(tmp_path, capsys):
         init_section(tmp_path, code="ok", section="Perf")
     with pytest.raises(SystemExit):
         cli_main(["site", "init", str(tmp_path), "--code", "bad name"])
+
+
+AWAITING = """
+cases:
+  - title: Heat
+    group: Solvers
+    description: Strong scaling of the heat solver.
+    tags: [cpu, mpi]
+    code:
+      - {path: heat.py, url: "https://example.org/heat.py"}
+    executions:
+      path: "data/mycode/heat/{execution}/run*/profiling_data.h5"
+  - title: Poisson
+    runs: [data/np*.h5]
+"""
+
+
+def test_a_case_without_runs_yet_gets_a_page_saying_so(tmp_path, capsys):
+    _write_profiles(tmp_path / "data")
+    (tmp_path / "heat.py").write_text("print('heat')\n")
+    path = _manifest(tmp_path, AWAITING)
+
+    manifest = load_manifest(path)
+    heat = manifest.cases[0]
+    assert heat.awaiting == "data/mycode/heat/{execution}/run*/profiling_data.h5"
+    assert heat.runs == () and heat.executions == ()
+
+    assert cli_main(["site", str(path), "--check"]) == 0
+    captured = capsys.readouterr()
+    assert "warning: case 'heat' has no runs yet" in captured.err
+    assert "2 case(s), 3 run(s), ok" in captured.out
+
+    out = tmp_path / "docs"
+    result = build_site(manifest, out)
+    assert any("'heat' has no runs yet" in note for note in result.notes)
+    page = (out / CONTENT / "solvers" / "heat.mdx").read_text()
+    assert ":::note[No runs yet]" in page
+    assert "scope-profiler jobs run" in page
+    assert "Strong scaling of the heat solver." in page
+    assert "<Files data={data} files={data.code} />" in page
+    code = _data(out, "solvers", "heat.data.json")["code"]
+    assert code[0]["link"] == "https://example.org/heat.py"
+    index = (out / CONTENT / "index.mdx").read_text()
+    assert "no runs yet" in index
+    cases = json.loads((out / PUBLIC / "index.json").read_text())["cases"]
+    assert cases[0]["runs"] == [] and cases[0]["executions"] == 0
+    assert (out / CONTENT / "poisson.mdx").is_file()
+
+
+def test_a_case_without_runs_or_code_and_alone(tmp_path):
+    text = (
+        "cases:\n  - title: Lonely\n    executions:\n"
+        '      path: "nothing/{execution}/np*.h5"\n'
+    )
+    out = tmp_path / "docs"
+    build_site(load_manifest(_manifest(tmp_path, text)), out)
+    page = (out / CONTENT / "lonely.mdx").read_text()
+    assert "No runs yet" in page
+    assert "Files" not in page
+    index = (out / CONTENT / "index.mdx").read_text()
+    assert "| - |" in index
+
+
+def test_a_runs_path_that_matches_nothing_is_still_an_error(tmp_path):
+    text = "cases:\n  - title: Typo\n    runs: [data/np*.h5]\n"
+    with pytest.raises(SiteError, match="no file matches"):
+        load_manifest(_manifest(tmp_path, text))

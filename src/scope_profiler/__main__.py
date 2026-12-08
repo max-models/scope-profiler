@@ -646,6 +646,11 @@ def _site(argv):
     try:
         manifest = load_manifest(args.manifest)
         if args.check:
+            from scope_profiler.astro_site import _awaiting_note
+
+            for case in manifest.cases:
+                if case.awaiting is not None:
+                    print(f"warning: {_awaiting_note(case)}", file=sys.stderr)
             runs = sum(len(case.runs) for case in manifest.cases)
             print(f"{args.manifest}: {len(manifest.cases)} case(s), {runs} run(s), ok")
             return 0

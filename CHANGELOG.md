@@ -17,6 +17,10 @@
   `{launch_id}` and `{label}` filled in), and with a case's `columns` the keys picked from
   these and from the `run_metadata.json` the program wrote (`application_metadata`), which is
   published only for the keys listed. Unlike a launch's `metadata`, `info` does not name the run.
+- A catalogue case whose `executions` pattern matches nothing yet (a profiling case before its
+  first upload) gets a page saying it has no runs yet, with its description, tags and code,
+  listed as such on the index; `site --check` warns instead of failing. A `runs` path that
+  matches nothing is still an error.
 
 - Hot loops in C and C++: detail levels (`SP_PROFILE_SCOPE_L(3, ...)`, compiled out above
   `SP_PROFILE_LEVEL`, default 1), opt-in tags (`SP_PROFILE_SCOPE_TAG`, `sp_region_tagged`,

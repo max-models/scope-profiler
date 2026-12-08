@@ -238,6 +238,9 @@ class Case:
     #: The columns of the runs table, looked up in each run's ``info`` and then in what
     #: the program recorded; None shows every key of the runs' ``info``.
     columns: tuple[str, ...] | None = None
+    #: The executions pattern of a case that has no runs yet (nothing matches it, as for
+    #: a profiling case before its first upload); its page says so.
+    awaiting: str | None = None
 
 
 @dataclass(frozen=True)
@@ -667,8 +670,7 @@ def _discover_executions(spec: dict, where: str, root: Path) -> tuple[Execution,
                 failed=tuple(meta.get("failed") or ()),
             )
         )
-    if not found:
-        raise SiteError(f"{here}: no directory matches {pattern!r}")
+    # Nothing yet (a profiling case before its first upload): the case waits for runs.
     if all(item.date for item in found):
         found.sort(key=lambda item: item.date)
     return tuple(found)
@@ -820,6 +822,12 @@ def load_manifest(path: str | Path) -> Manifest:
             if "executions" in raw
             else ()
         )
+        # Only a pattern can find no executions; a list of them always names some.
+        awaiting = (
+            raw["executions"]["path"]
+            if "executions" in raw and not executions
+            else None
+        )
         cases.append(
             Case(
                 id=case_id,
@@ -828,6 +836,8 @@ def load_manifest(path: str | Path) -> Manifest:
                 runs=(
                     executions[-1].runs
                     if executions
+                    else ()
+                    if awaiting is not None
                     else _expand_runs(raw.get("runs"), where, root)
                 ),
                 description=_text(raw.get("description", ""), f"{where}.description"),
@@ -846,6 +856,7 @@ def load_manifest(path: str | Path) -> Manifest:
                 images=_expand_figures(raw.get("images"), f"{where}.images", root),
                 code=_expand_code(raw.get("code"), f"{where}.code", root),
                 columns=columns,
+                awaiting=awaiting,
             ),
         )
     return Manifest(
@@ -1729,6 +1740,14 @@ def _with_trend(chart_data, history, directory: Path, url_base: str, files) -> d
     return {**chart_data, "panels": [*chart_data["panels"], panel]}
 
 
+def _awaiting_note(case: Case) -> str:
+    """The warning for a case whose executions pattern matches nothing yet."""
+    return (
+        f"case {case.id!r} has no runs yet: nothing matches {case.awaiting!r}; "
+        "its page says so until the first upload"
+    )
+
+
 def _index_page(manifest: Manifest, summaries: list[dict], catalogue_link: str) -> str:
     rows = []
     with_executions = any("executions" in summary for summary in summaries)
@@ -1736,13 +1755,18 @@ def _index_page(manifest: Manifest, summaries: list[dict], catalogue_link: str) 
         case = summary["case"]
         group = f"{slugify(case.group)}/" if case.group else ""
         ranks = sorted({run["ranks"] for run in summary["runs"]})
-        rank_text = str(ranks[0]) if len(ranks) == 1 else f"{ranks[0]}-{ranks[-1]}"
+        if not ranks:
+            rank_text = "-"
+        elif len(ranks) == 1:
+            rank_text = str(ranks[0])
+        else:
+            rank_text = f"{ranks[0]}-{ranks[-1]}"
         rows.append(
             [
                 f"[{_mdx(case.title)}]({catalogue_link}{group}{case.id}/)",
                 _mdx(case.group or ""),
                 ", ".join(_code(tag) for tag in case.tags),
-                str(len(case.runs)),
+                str(len(case.runs)) if case.awaiting is None else "no runs yet",
                 rank_text,
                 *([str(summary.get("executions", 1))] if with_executions else []),
             ],
@@ -2180,9 +2204,61 @@ def build_site(
             files,
         )
 
+    def build_awaiting(case, relative, case_order):
+        """The page of a case without runs yet: what it is, and how its runs arrive."""
+        case_page = content / relative.parent / f"{case.id}.mdx"
+        case_url = f"/{section}/{relative.as_posix()}"
+        code = _attach_code(
+            case.code,
+            f"case {case.id!r}",
+            public / relative / "_case",
+            f"{case_url}/_case",
+            files,
+        )
+        _write(
+            case_page.with_name(f"{case.id}.data.json"),
+            _dump_json({"code": code}),
+            files,
+        )
+        body = []
+        if case.description:
+            body.append(_mdx(case.description))
+        if case.tags:
+            body.append("Tags: " + ", ".join(_code(tag) for tag in case.tags))
+        body.append(
+            ":::note[No runs yet]\n"
+            "No run of this case has been uploaded yet. Its runs arrive when its "
+            "profiling jobs case file is run on a cluster with "
+            "`scope-profiler jobs run <case>.toml --upload`, and appear here with the "
+            f"next build of the site (they are found by {_code(case.awaiting)}).\n"
+            ":::"
+        )
+        names = []
+        if code:
+            names.append("Files")
+            body.append("## Code\n\n<Files data={data} files={data.code} />")
+        _write(
+            case_page,
+            _frontmatter(
+                case.title, case.description, label=case.title, order=case_order
+            )
+            + "\n\n"
+            + f'import data from "./{case.id}.data.json";\n'
+            + _import_lines(case_page.parent, components, names)
+            + "\n\n"
+            + "\n\n".join(body)
+            + "\n",
+            files,
+        )
+
     for case_order, case in enumerate(manifest.cases, start=1):
         group = slugify(case.group) if case.group else None
         relative = Path(group, case.id) if group else Path(case.id)
+        if case.awaiting is not None:
+            build_awaiting(case, relative, case_order)
+            notes.append(_awaiting_note(case))
+            summaries.append({"case": case, "runs": [], "executions": 0})
+            continue
         if not case.executions:
             summaries.append(
                 {"case": case, "runs": build_unit(case, relative, case_order)}

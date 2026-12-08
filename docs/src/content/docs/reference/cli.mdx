@@ -624,6 +624,11 @@ execution as it stands: with `path: "<label>/{execution}/run*/profiling_data.h5"
 `case_metadata.json` gives the date, commit, branch and cluster (never the host or environment it
 also records), and the runs that left no profile are listed as failed runs, with their job state.
 
+A pattern that matches nothing yet, as for a profiling case before its first upload, is not an
+error: `--check` warns, and the case gets a page saying it has no runs yet (with its description,
+tags and code, and how its runs arrive), listed as such on the index. A `runs` path that matches
+nothing is still an error, since that is a typo.
+
 A run is named by its label in the manifest, else by the label in its profile or its file name,
 unless that says nothing (`profiling_data`, `run01`) or another run of the case has the same name:
 then by what its profile recorded, its ranks and threads (`np4`, `np4 x 2 threads`), and the
