@@ -203,6 +203,9 @@ struct sp_profiler {
     int64_t tick0;
     int64_t ns0;
     double ns_per_tick;
+    /* Set once a file has been written: the rate is then fixed, so every
+     * file this profiler writes converts the same ticks to the same ns. */
+    int rate_frozen;
     /* Cross-region stack of open entries, for sp_profiler_end_last(): a
      * region id, or -(id + 1) for a skipped entry. */
     int open_stack[SP_MAX_OPEN];
@@ -387,7 +390,7 @@ static void calibrate(sp_profiler *profiler)
     int64_t tick;
     int64_t ns;
 
-    if (!profiler->cycle_counter) {
+    if (!profiler->cycle_counter || profiler->rate_frozen) {
         return;
     }
     while (sp_now_ns() - profiler->ns0 < SP_CALIBRATION_NS) {
@@ -1693,6 +1696,7 @@ static int write_trace(sp_profiler *profiler)
 static int write_output(sp_profiler *profiler)
 {
     calibrate(profiler);
+    profiler->rate_frozen = 1;
 #ifdef SP_USE_HDF5
     if (profiler->format == SP_OUTPUT_HDF5) {
         return write_hdf5(profiler);
