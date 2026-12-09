@@ -972,13 +972,13 @@ class ProfilingResults:
 
         Examples
         --------
-        ::
-
-            results = read_h5("profiling_data.h5")
-            for rank, regions in results.get_likwid_regions().items():
-                for tag, result in regions.items():
-                    for name, values in zip(result.metric_names, result.metrics):
-                        print(rank, tag, name, values)
+        ```python
+        results = read_h5("profiling_data.h5")
+        for rank, regions in results.get_likwid_regions().items():
+            for tag, result in regions.items():
+                for name, values in zip(result.metric_names, result.metrics):
+                    print(rank, tag, name, values)
+        ```
         """
         if rank is None:
             return dict(self._likwid)
