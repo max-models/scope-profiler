@@ -1,0 +1,94 @@
+name: Downstream (GVEC)
+
+# A few of GVEC's own tests against this checkout of scope-profiler, run with
+# the pytest plugin (`--scope-profile`). GVEC is scope-profiler's main user:
+# its `pygvec run --timings` profiles a run in a session and is called from
+# notebooks and tests too. Pinned to a GVEC commit, so a change on their side
+# cannot turn this red; move the pin to follow them.
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+    branches: [main, devel]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GVEC_REPO: https://gitlab.mpcdf.mpg.de/gvec-group/gvec.git
+  # The scope-profiler-new branch, which instruments GVEC with scope-profiler.
+  GVEC_COMMIT: c8bcd08cc3964b64f64ba2c7b9ae32aa01af3ad5
+
+jobs:
+  gvec:
+    name: GVEC tests with --scope-profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install GVEC's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfortran g++ cmake make \
+            liblapack-dev zlib1g-dev libnetcdf-dev libnetcdff-dev pkg-config
+
+      - name: Fetch GVEC at the pinned commit
+        run: |
+          git init -q gvec
+          git -C gvec fetch -q --depth 1 "$GVEC_REPO" "$GVEC_COMMIT"
+          git -C gvec checkout -q FETCH_HEAD
+
+      # GVEC wraps its session in _timings_session, which resets the profiler
+      # afterwards because a session used to leave it recording. A session
+      # now ends inactive by itself, so call it directly: test_run_timings
+      # then checks that, from GVEC's side.
+      - name: Drop GVEC's reset-after-session workaround
+        run: |
+          sed -i 's/profiling = _timings_session(/profiling = ProfileManager.session(/' \
+            gvec/python/gvec/scripts/run.py
+          grep -q 'profiling = ProfileManager.session(' gvec/python/gvec/scripts/run.py
+
+      - name: Install scope-profiler and GVEC
+        run: |
+          python -m pip install --upgrade pip
+          # scope-profiler first, so GVEC's requirement on it is already met.
+          python -m pip install -e . pytest
+          python -m pip install ./gvec
+
+      - name: Run GVEC tests with the pytest plugin
+        working-directory: gvec
+        run: |
+          python -m pytest -p no:cacheprovider --require-pygvec \
+            --scope-profile --scope-profile-out "$RUNNER_TEMP/gvec-tests.h5" \
+            --scope-profile-phases all \
+            "test-CI/unit-pygvec/test_scripts.py::test_version" \
+            "test-CI/unit-pygvec/test_scripts.py::test_build_type" \
+            "test-CI/unit-pygvec/test_scripts.py::test_run_timings"
+
+      - name: Check the plugin's profile
+        run: |
+          python - "$RUNNER_TEMP/gvec-tests.h5" <<'EOF'
+          import sys
+
+          from scope_profiler import read_h5
+
+          names = set(read_h5(sys.argv[1]).region_names)
+          prefix = "pytest::test-CI/unit-pygvec/test_scripts.py::"
+          tests = ("test_version", "test_build_type", "test_run_timings")
+          expected = {f"{prefix}{t}::{p}" for t in tests for p in ("setup", "call", "teardown")}
+          assert names == expected, sorted(names ^ expected)
+          print(f"{len(names)} regions, as expected")
+          EOF
+          scope-profiler inspect "$RUNNER_TEMP/gvec-tests.h5" --regions-only --quiet
