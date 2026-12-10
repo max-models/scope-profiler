@@ -75,9 +75,11 @@ and `scope-profiler tags` lists the tags of the installed packages; a library
 makes its tags discoverable there with a `scope_profiler.opt_in_tags` entry
 point (see the [CLI reference](/scope-profiler/reference/cli/#scope-profiler-tags)).
 
-Test suites reset the profiler between tests with `sp.reset()`, which keeps
-the instrumentation (decorated functions and `define_region` definitions)
-so that it records again after the next `setup()`.
+`sp.reset()` forgets the configuration and everything recorded but keeps the
+instrumentation (decorated functions and `define_region` definitions), so that
+it records again after the next `setup()`. A `session()` does this itself when
+its block exits, keeping only `last_results()`; test suites call it between
+tests, and code that uses `setup()` and `finalize()` calls it to stop recording.
 `scope_profiler.testing` checks a library's tag in one test:
 `assert_opt_in_tag("mylib", run=fn, expected={"mylib.solve"})` asserts that the
 regions are off by default, recorded with `enable_tags=["mylib"]` and `["*"]`,

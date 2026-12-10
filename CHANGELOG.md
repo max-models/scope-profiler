@@ -1,7 +1,19 @@
 # Changelog
 
 ## Unreleased
+### Changed
+
+- A `session()` turns profiling off when its block exits: the manager is left as `reset()`
+  leaves it, with `is_active()` False and instrumented code calling straight through until the
+  next `setup()` or `session()`, instead of recording at full cost into buffers that were never
+  written. `run.results` and `last_results()` are kept. `setup()`/`finalize()` used directly
+  still keep recording after `finalize()`.
+
 ### Added
+
+- `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
+  example under `scope-profiler run`) instead of raising; the joined block records into that
+  run and leaves its finalization to it. Without such a run it is an ordinary session.
 
 - `work=` and `work_unit=` on `sp.profile` (a number, or a callable of the decorated
   function's arguments) and on `sp.region` (a number), also through `sp.library`: only that
