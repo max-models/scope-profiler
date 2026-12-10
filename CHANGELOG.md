@@ -14,6 +14,9 @@
 - `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
   example under `scope-profiler run`) instead of raising; the joined block records into that
   run and leaves its finalization to it. Without such a run it is an ordinary session.
+- Tests of a downstream app instrumented like GVEC (`tests/test_downstream_app.py`, and
+  `tests/check_downstream_mpi.py` on three ranks in the MPI job): repeated, failing and joined
+  runs, `scope-profiler run`, threads and a Fortran kernel in the same process.
 
 - `work=` and `work_unit=` on `sp.profile` (a number, or a callable of the decorated
   function's arguments) and on `sp.region` (a number), also through `sp.library`: only that
