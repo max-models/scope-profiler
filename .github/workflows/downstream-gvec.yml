@@ -91,4 +91,22 @@ jobs:
           assert names == expected, sorted(names ^ expected)
           print(f"{len(names)} regions, as expected")
           EOF
-          scope-profiler inspect "$RUNNER_TEMP/gvec-tests.h5" --regions-only --quiet
+
+      - name: Print the plugin's table
+        run: |
+          python - "$RUNNER_TEMP/gvec-tests.h5" <<'EOF'
+          import io
+          import os
+          import sys
+
+          from scope_profiler import read_h5
+
+          buffer = io.StringIO()
+          read_h5(sys.argv[1]).print_summary(
+              columns=["region", "total"], sort="total", suppress_notes=True, stream=buffer
+          )
+          table = buffer.getvalue()
+          print(table)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"### GVEC tests under pytest --scope-profile\n\n```text\n{table}```\n")
+          EOF

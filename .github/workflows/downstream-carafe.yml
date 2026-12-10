@@ -77,3 +77,23 @@ jobs:
           assert len(calls) == 7, calls
           print(f"{len(names)} regions, as expected")
           EOF
+
+      - name: Print the plugin's table
+        working-directory: ${{ runner.temp }}/carafe
+        run: |
+          .venv/bin/python - "$RUNNER_TEMP/carafe-tests.h5" <<'EOF'
+          import io
+          import os
+          import sys
+
+          from scope_profiler import read_h5
+
+          buffer = io.StringIO()
+          read_h5(sys.argv[1]).print_summary(
+              columns=["region", "total"], sort="total", suppress_notes=True, stream=buffer
+          )
+          table = buffer.getvalue()
+          print(table)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"### carafe tests under pytest --scope-profile\n\n```text\n{table}```\n")
+          EOF
