@@ -1,0 +1,79 @@
+name: Downstream (carafe)
+
+# A few of carafe's own tests, its profiling tests among them, against this
+# checkout of scope-profiler, run with the pytest plugin (`--scope-profile`).
+# Pinned to a carafe commit, so a change on its side cannot turn this red;
+# move the pin to follow it.
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+    branches: [main, devel]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REPO: https://github.com/max-models/carafe
+  COMMIT: edcc7817a2f0e992c023aa38202b71575b820c96
+
+jobs:
+  carafe:
+    name: carafe tests with --scope-profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - name: Fetch carafe at the pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/carafe"
+          git -C "$RUNNER_TEMP/carafe" fetch -q --depth 1 "$REPO" "$COMMIT"
+          git -C "$RUNNER_TEMP/carafe" checkout -q FETCH_HEAD
+
+      - name: Install it with its test extra, then this scope-profiler
+        working-directory: ${{ runner.temp }}/carafe
+        run: |
+          uv sync --extra test
+          uv pip install --python .venv/bin/python -e "$GITHUB_WORKSPACE"
+          .venv/bin/python -c "import scope_profiler as sp; print(sp.__version__, sp.__file__)"
+
+      # .venv/bin/python rather than `uv run`, which would sync the lock again
+      # and put the locked scope-profiler back.
+      - name: Run the tests with the pytest plugin
+        working-directory: ${{ runner.temp }}/carafe
+        run: |
+          .venv/bin/python -m pytest -p no:cacheprovider -q \
+            --scope-profile --scope-profile-phases all \
+            --scope-profile-out "$RUNNER_TEMP/carafe-tests.h5" \
+            src/carafe/tests/unit/test_profiling.py \
+            src/carafe/tests/unit/test_reactions.py::test_an_ionization_process_gives_its_rate_and_threshold_loss \
+            src/carafe/tests/unit/test_mhd_kernels.py::test_the_compiled_kernels_are_used
+
+      - name: Check the plugin's profile
+        working-directory: ${{ runner.temp }}/carafe
+        run: |
+          .venv/bin/python - "$RUNNER_TEMP/carafe-tests.h5" <<'EOF'
+          import sys
+
+          from scope_profiler import read_h5
+
+          names = read_h5(sys.argv[1]).region_names
+          assert all(name.startswith("pytest::") for name in names), names
+          phases = {name.rsplit("::", 1)[1] for name in names}
+          assert phases == {"setup", "call", "teardown"}, phases
+          calls = [name for name in names if name.endswith("::call")]
+          assert len(calls) == 7, calls
+          print(f"{len(names)} regions, as expected")
+          EOF
