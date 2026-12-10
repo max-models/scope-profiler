@@ -236,13 +236,15 @@ class ScopeMagics(Magics):
             use_line_profiler=True,
         ) as run:
             self.shell.run_cell(cell)
+            # The session's end resets the manager, so keep the regions.
+            regions = dict(ProfileManager.get_all_regions())
         results = run.results
         self._store(name, results)
         if not args.quiet:
             print(f"%%scope_line {name!r}")
             results.print_summary(suppress_notes=True)
         if not args.quiet_lines:
-            for region_name, region in ProfileManager.get_all_regions().items():
+            for region_name, region in regions.items():
                 if region_name == _SESSION_ROOT_REGION:
                     continue
                 if isinstance(region, LineProfilerRegion):

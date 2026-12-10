@@ -317,6 +317,7 @@ class _ProfilingSession(ContextDecorator):
         return_results,
         native_traces,
         suppress_notes=False,
+        reuse_active=False,
     ):
         self._manager = manager
         self._setup_kwargs = setup_kwargs
@@ -325,8 +326,10 @@ class _ProfilingSession(ContextDecorator):
         self._return_results = return_results
         self._native_traces = native_traces
         self._suppress_notes = suppress_notes
+        self._reuse_active = reuse_active
         self.results = None
         self._root_region = None
+        self._joined = False
 
     def _recreate_cm(self):
         """Give every decorated invocation its own session state."""
@@ -338,9 +341,16 @@ class _ProfilingSession(ContextDecorator):
             self._return_results,
             self._native_traces,
             self._suppress_notes,
+            self._reuse_active,
         )
 
     def __enter__(self):
+        if self._reuse_active and self._manager._has_live_run():
+            # Join the run that is already going: it owns the setup, the
+            # finalization and the file, so this block only records into it.
+            self._joined = True
+            return self
+        self._joined = False
         self._manager.setup(**self._setup_kwargs)
         # Keep every region created in the session under one interval.  Apart
         # from making the total elapsed time explicit, this gives call-graph
@@ -351,6 +361,8 @@ class _ProfilingSession(ContextDecorator):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
+        if self._joined:
+            return False
         try:
             self._root_region.__exit__(exc_type, exc_value, traceback)
         finally:
@@ -369,11 +381,11 @@ class _ProfilingSession(ContextDecorator):
                 # a later, unrelated event loop still feeding a finished run.
                 # (setup()/finalize() used directly instead keep them until
                 # the next setup(), since finalize() there can be a
-                # checkpoint in the middle of a run.)
-                config = self._manager._config
-                if config is not None and config.tracker is not None:
-                    config.tracker.uninstall()
-                self._manager._stop_mpi_call_profiling()
+                # checkpoint in the middle of a run.)  For the same reason
+                # the regions are switched off: the file is written, so
+                # anything recorded after this point would cost time and go
+                # nowhere.
+                self._manager._end_session()
         return False
 
 
@@ -2821,6 +2833,11 @@ class ProfileManager:
         )
 
     @classmethod
+    def _has_live_run(cls) -> bool:
+        """Whether a run is set up and not yet finalized (setup() would refuse)."""
+        return cls._configured and cls._lifecycle_state is _LifecycleState.ACTIVE
+
+    @classmethod
     def last_results(cls):
         """Most recent in-memory results requested from this manager, if any."""
         return cls._last_results
@@ -3146,13 +3163,15 @@ class ProfileManager:
         native_traces=None,
         output=_UNSET,
         replace: bool = False,
+        reuse_active: bool = False,
         config_path: str | os.PathLike[str] | None = None,
         **overrides: "Unpack[SetupOptions]",
     ):
         """Return a context manager that sets up and finalizes profiling.
 
         Every argument other than ``verbose``, ``verbose_line_profiler``,
-        ``suppress_notes``, ``return_results`` and ``native_traces`` is passed to :meth:`setup`,
+        ``suppress_notes``, ``return_results``, ``native_traces`` and
+        ``reuse_active`` is passed to :meth:`setup`,
         with the same meaning and precedence there - ``options`` (a
         :class:`~scope_profiler.profile_config.ProfilingOptions`),
         ``config_path``, and any setting as a keyword::
@@ -3165,6 +3184,22 @@ class ProfileManager:
 
         Finalization runs even when the profiled block raises; the original
         exception is preserved.
+
+        The session is the profiling window: once the block has exited, the
+        manager is back in the state :meth:`reset` leaves, with
+        :meth:`is_active` False and every instrumented region calling
+        straight through until the next :meth:`setup` or ``session()``. Only
+        :meth:`last_results` (and ``run.results``) are kept. Use
+        :meth:`setup` and :meth:`finalize` directly for a run that should
+        keep recording after a checkpoint.
+
+        With ``reuse_active=True``, a session entered while another run of
+        this manager is set up and not yet finalized (for example under
+        ``scope-profiler run``) joins that run instead of raising: it sets up
+        nothing, its block records into the outer run, and leaving it neither
+        finalizes nor resets anything, so ``run.results`` stays None. Without
+        such a run it is an ordinary session. ``replace=True`` and
+        ``reuse_active=True`` exclude each other.
 
         ``native_traces`` is handed to :meth:`finalize`, which folds the
         output of a C or Fortran library profiled in this same process into
@@ -3179,6 +3214,8 @@ class ProfileManager:
                     solve()
             results = run.results
         """
+        if replace and reuse_active:
+            raise TypeError("replace and reuse_active cannot be combined")
         setup_kwargs: dict = dict(overrides)
         if output is not _UNSET:
             setup_kwargs["output"] = output
@@ -3196,6 +3233,7 @@ class ProfileManager:
             return_results,
             native_traces,
             suppress_notes,
+            reuse_active,
         )
 
     @classmethod
@@ -3313,7 +3351,9 @@ class ProfileManager:
         configured, every region disabled until the next :meth:`setup`.
         Decorated functions and :meth:`define_region` definitions stay
         registered, and decorated functions call straight through until then.
-        Meant for test suites that profile in more than one test::
+        A :meth:`session` does this itself when its block exits; call it
+        after :meth:`setup` and :meth:`finalize`, and in test suites that
+        profile in more than one test::
 
             @pytest.fixture(autouse=True)
             def _fresh_profiler():
@@ -3326,6 +3366,18 @@ class ProfileManager:
         cls._region_cls = DisabledProfileRegion
         for _name, func, _bound, _tags in cls._decorated_functions():
             _bound[:] = [None, func, True]
+
+    @classmethod
+    def _end_session(cls) -> None:
+        """Return to the unconfigured state at the end of a session.
+
+        :meth:`reset`, which also uninstalls the thread, asyncio and greenlet
+        hooks and the mpi4py proxies, but keeping :meth:`last_results`, so
+        that ``return_results=True`` stays readable after the block.
+        """
+        results = cls._last_results
+        cls.reset()
+        cls._last_results = results
 
     @classmethod
     def _reset(cls) -> None:
