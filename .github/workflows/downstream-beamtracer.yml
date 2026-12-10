@@ -1,0 +1,79 @@
+name: Downstream (beamtracer)
+
+# A few of beamtracer's own tests, its profiling tests among them, against this
+# checkout of scope-profiler, run with the pytest plugin (`--scope-profile`).
+# Pinned to a beamtracer commit, so a change on its side cannot turn this red;
+# move the pin to follow it.
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+    branches: [main, devel]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REPO: https://github.com/max-models/beamtracer
+  COMMIT: 63cf3892bde24d05cc404e5e22a03fe9818e3b72
+
+jobs:
+  beamtracer:
+    name: beamtracer tests with --scope-profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - name: Fetch beamtracer at the pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/beamtracer"
+          git -C "$RUNNER_TEMP/beamtracer" fetch -q --depth 1 "$REPO" "$COMMIT"
+          git -C "$RUNNER_TEMP/beamtracer" checkout -q FETCH_HEAD
+
+      - name: Install it with its test extra, then this scope-profiler
+        working-directory: ${{ runner.temp }}/beamtracer
+        run: |
+          uv sync --extra test
+          uv pip install --python .venv/bin/python -e "$GITHUB_WORKSPACE"
+          .venv/bin/python -c "import scope_profiler as sp; print(sp.__version__, sp.__file__)"
+
+      # .venv/bin/python rather than `uv run`, which would sync the lock again
+      # and put the locked scope-profiler back.
+      - name: Run the tests with the pytest plugin
+        working-directory: ${{ runner.temp }}/beamtracer
+        run: |
+          .venv/bin/python -m pytest -p no:cacheprovider -q \
+            --scope-profile --scope-profile-phases all \
+            --scope-profile-out "$RUNNER_TEMP/beamtracer-tests.h5" \
+            src/beamtracer/tests/unit/test_profiling.py \
+            src/beamtracer/tests/unit/test_units.py::test_the_configuration_round_trips_with_units \
+            src/beamtracer/tests/unit/test_neighbours.py::test_the_kernel_pushes_outwards_and_is_symmetric
+
+      - name: Check the plugin's profile
+        working-directory: ${{ runner.temp }}/beamtracer
+        run: |
+          .venv/bin/python - "$RUNNER_TEMP/beamtracer-tests.h5" <<'EOF'
+          import sys
+
+          from scope_profiler import read_h5
+
+          names = read_h5(sys.argv[1]).region_names
+          assert all(name.startswith("pytest::") for name in names), names
+          phases = {name.rsplit("::", 1)[1] for name in names}
+          assert phases == {"setup", "call", "teardown"}, phases
+          calls = [name for name in names if name.endswith("::call")]
+          assert len(calls) == 7, calls
+          print(f"{len(names)} regions, as expected")
+          EOF
