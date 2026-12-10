@@ -676,6 +676,16 @@ jobs:
           mpirun --oversubscribe -n 4 python3 src/scope_profiler/tests/test_mpi.py
           scope-profiler inspect profiling_data.h5 --regions-only --quiet
 
+      # The downstream app of test_downstream_app.py on every rank: repeated
+      # sessions, joined runs and a stage that fails on one rank only, whose
+      # collective finalize must still meet the other ranks'.
+      - name: Test the downstream app (MPI)
+        run: |
+          mkdir -p "$RUNNER_TEMP/downstream-mpi"
+          cd "$RUNNER_TEMP/downstream-mpi"
+          mpirun --oversubscribe -n 3 python3 \
+            "$GITHUB_WORKSPACE/src/scope_profiler/tests/check_downstream_mpi.py"
+
       - name: Test parallel HDF5 writer
         run: |
           python3 -c "import h5py; assert h5py.get_config().mpi"
