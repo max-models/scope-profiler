@@ -415,6 +415,66 @@ class _WorkScope:
             )
 
 
+class CollectiveRegion:
+    """A region that times the wait at a collective apart from the collective.
+
+    ``sp.region("exchange", collective=comm)`` first calls ``comm.Barrier()``
+    inside a region named ``exchange.wait`` and then times the body as
+    ``exchange``: the wait is the time this rank spent waiting for the
+    slowest one to arrive, and the body is the collective (or other work)
+    itself. Opt-in, since the extra barrier is a synchronisation the program
+    would not otherwise do.
+
+    The wrapper delegates everything else (``region_name``, ``tags``,
+    ``wrap``, ...) to the region it wraps.
+    """
+
+    __slots__ = ("_collective", "_manager", "_name", "_region", "_tags", "_wait_region")
+
+    def __init__(self, region, name: str, collective, manager, tags=None) -> None:
+        self._region = region
+        self._name = name
+        self._collective = collective
+        self._manager = manager
+        self._tags = tuple(tags) if tags else None
+        self._wait_region = None
+
+    @property
+    def wait_region_name(self) -> str:
+        """Name of the region that times the wait before the body."""
+        return f"{self._name}.wait"
+
+    def _barrier(self):
+        """The communicator's barrier, unwrapping a ``ProfiledMPIComm``."""
+        target = getattr(self._collective, "communicator", self._collective)
+        barrier = getattr(target, "Barrier", None) or getattr(target, "barrier", None)
+        if barrier is None:
+            raise TypeError(
+                "collective= expects a communicator with Barrier() or barrier() "
+                f"(got {type(self._collective).__name__})",
+            )
+        return barrier
+
+    def __getattr__(self, name):
+        return getattr(self._region, name)
+
+    def __enter__(self):
+        barrier = self._barrier()
+        if self._wait_region is None:
+            # Same tags as the body, so an opt-in tag or a tag filter keeps
+            # the wait and the work consistent.
+            self._wait_region = self._manager.region(
+                self.wait_region_name,
+                tags=self._tags,
+            )
+        with self._wait_region:
+            barrier()
+        return self._region.__enter__()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._region.__exit__(exc_type, exc_value, traceback)
+
+
 class ProfileManager:
     """Manage and track a set of profiling regions.
 
@@ -676,6 +736,7 @@ class ProfileManager:
         tags=None,
         work=None,
         work_unit=None,
+        collective=None,
     ) -> BaseProfileRegion:
         """
         Get the profiling region named ``region_name``, creating it if needed.
@@ -712,11 +773,26 @@ class ProfileManager:
             returned as it is.
         work_unit : str, optional
             The name of the unit of ``work``.
+        collective : mpi4py communicator, optional
+            Split the wait before a collective from the collective itself:
+            entering the region first calls the communicator's
+            ``Barrier()`` inside a region named ``<region_name>.wait``, then
+            times the body as ``<region_name>``. Off by default, because the
+            extra barrier is a synchronisation the program would not
+            otherwise do; every rank must pass the option (or none may),
+            since a barrier entered on some ranks only would hang. Regions
+            called *before* the body on some ranks but not others are not
+            what this measures: it assumes the code before the collective is
+            balanced, and blames the spread of the arrival times on the
+            wait. A ``ProfiledMPIComm`` is unwrapped, so the barrier itself is
+            not recorded twice.
 
         Returns
         -------
         ProfileRegion : The ProfileRegion instance (a scope that reports
-            ``work`` around it when ``work`` is given and recorded).
+            ``work`` around it when ``work`` is given and recorded, and a
+            :class:`CollectiveRegion` that adds the wait region when
+            ``collective`` is given).
 
         Notes
         -----
@@ -761,9 +837,20 @@ class ProfileManager:
         if functions is not None:
             for func in functions:
                 region.add_function(func)
-        if work is not None and cls._records_work(region):
-            return _WorkScope(region, cls._work_values(work, work_unit))
-        return region
+        scope = (
+            _WorkScope(region, cls._work_values(work, work_unit))
+            if work is not None and cls._records_work(region)
+            else region
+        )
+        if collective is not None:
+            return CollectiveRegion(
+                scope,
+                region_name,
+                collective,
+                cls,
+                tags=region.tags,
+            )
+        return scope
 
     #: Original name for :meth:`region`, kept so existing instrumentation
     #: keeps working unchanged. Same object, not a forwarding wrapper: this
