@@ -367,6 +367,30 @@ def test_cli_accepts_region_table_columns(sample_file, capsys):
     assert "setup" in out and "solve" in out and "TOTAL" not in out
 
 
+def test_inspect_shows_rank_imbalance_and_call_spread(sample_file, capsys):
+    """The two spreads are distinct columns with distinct meanings (#399)."""
+    inspect_main(
+        [
+            str(sample_file),
+            "--regions-only",
+            "--columns",
+            "region",
+            "total",
+            "imbalance",
+            "call_spread",
+            "--sort",
+            "call_spread",
+        ],
+    )
+    out = capsys.readouterr().out
+    header = next(line for line in out.splitlines() if "total [s]" in line)
+
+    assert "imbalance [%]" in header
+    assert "call spread [%]" in header
+    # solve's calls are 2, 3, 4 and 4 s around a mean of 3.25 s.
+    assert "23.08" in out
+
+
 def test_cli_accepts_multiple_files_and_globs(sample_file, capsys):
     second = sample_file.parent / "second_run.h5"
     _write_sample_h5(second, {0: {"setup": ([0], [1 * NS])}}, metadata={"user": "max"})

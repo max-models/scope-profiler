@@ -88,6 +88,7 @@ SORT_KEYS = (
     "p95",
     "p99",
     "imbalance",
+    "call_spread",
     "per_work",
     "name",
 )
@@ -111,6 +112,7 @@ _COLUMNS = (
     ("p95", "p95 [s]"),
     ("p99", "p99 [s]"),
     ("imbalance", "imbalance [%]"),
+    ("call_spread", "call spread [%]"),
     ("work", "work"),
     ("per_work", "time/work [s]"),
 )
@@ -205,6 +207,38 @@ def _rank_imbalance_pct(region, ranks=None) -> float:
     if len(totals) < 2:
         return 0.0
     return (max(totals) / float(np.mean(totals)) - 1.0) * 100.0
+
+
+def _call_spread_pct(region, ranks=None) -> float:
+    """Excess of the longest call over the mean call, as a percentage.
+
+    The per-call analogue of :func:`_rank_imbalance_pct`: it describes the
+    calls (a slow first call, calls of different sizes), not the ranks, and
+    unlike the distribution columns it uses stored statistics for sampled and
+    aggregate-only regions.
+    """
+    selected = (
+        region.regions
+        if ranks is None
+        else {rank: region.regions[rank] for rank in ranks if rank in region.regions}
+    )
+    calls = 0
+    total = 0.0
+    longest = 0.0
+    for data in selected.values():
+        if not data.num_calls:
+            continue
+        calls += data.num_calls
+        total += data.total_duration
+        summary = data.stored_summary
+        if summary is not None and "maximum" in summary:
+            longest = max(longest, float(summary["maximum"]) / 1e9)
+        else:
+            longest = max(longest, data.max_duration)
+    mean = total / calls if calls else 0.0
+    if mean <= 0:
+        return 0.0
+    return (longest / mean - 1.0) * 100.0
 
 
 def _stored_distribution_statistics(per_rank):
@@ -305,7 +339,10 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
     """Collect the summary statistics shown for one region.
 
     Duration entries are ``None`` when the region has no recorded calls for
-    the selected ranks, which the table renders as a dash.
+    the selected ranks, which the table renders as a dash. ``imbalance`` is
+    the slowest rank's total over the mean rank total, while ``call_spread``
+    is the longest call over the mean call: the first describes the ranks,
+    the second the calls themselves.
     """
     if ranks is None:
         per_rank = region.regions
@@ -383,6 +420,11 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
                 if ranks is None
                 else _rank_imbalance_pct(region, ranks)
             ),
+            "call_spread": (
+                region.call_spread_pct
+                if ranks is None
+                else _call_spread_pct(region, ranks)
+            ),
             **work,
         }
     return {
@@ -406,6 +448,9 @@ def region_row(region, ranks=None, *, include_exclusive: bool = False) -> dict:
             region.rank_imbalance_pct
             if ranks is None
             else _rank_imbalance_pct(region, ranks)
+        ),
+        "call_spread": (
+            region.call_spread_pct if ranks is None else _call_spread_pct(region, ranks)
         ),
         **work,
     }
@@ -437,7 +482,9 @@ def region_rows(
         Restrict the statistics to these ranks (default: all).
     sort : str, optional
         One of :data:`SORT_KEYS`: ``start`` (default), ``total``, ``calls``, ``avg``,
-        ``min``, ``max`` and ``std`` sort descending, ``name`` alphabetically.
+        ``min``, ``max``, ``std``, ``imbalance`` (slowest rank over the mean
+        rank total) and ``call_spread`` (longest call over the mean call) sort
+        descending, ``name`` alphabetically.
     percentage_mode : {"coverage", "exclusive"}, optional
         Quantity used for the ``% session`` column. Wall-clock coverage is the
         default; exclusive time can be selected for attribution-focused tables.
@@ -583,6 +630,12 @@ def region_rows(
                 "p50": float(np.percentile(durations, 50)),
                 "p95": float(np.percentile(durations, 95)),
                 "p99": float(np.percentile(durations, 99)),
+                "call_spread": (
+                    0.0
+                    if float(np.mean(durations)) <= 0
+                    else (float(np.max(durations)) / float(np.mean(durations)) - 1.0)
+                    * 100.0
+                ),
                 "imbalance": (
                     0.0
                     if len(totals_by_rank) < 2
@@ -812,6 +865,9 @@ def format_region_table(rows, columns=None, percentage_mode: str = "coverage"):
             "p95": _format_duration(row["p95"]),
             "p99": _format_duration(row["p99"]),
             "imbalance": "-" if row["imbalance"] is None else f"{row['imbalance']:.2f}",
+            "call_spread": (
+                "-" if row.get("call_spread") is None else f"{row['call_spread']:.2f}"
+            ),
             "work": _format_work(row.get("work"), row.get("work_unit")),
             "per_work": (
                 "-" if row.get("per_work") is None else f"{row['per_work']:.3e}"

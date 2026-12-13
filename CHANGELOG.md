@@ -11,6 +11,16 @@
 
 ### Added
 
+- `call_spread` separates the spread of a region's calls from the load
+  imbalance of the ranks: the longest call over the mean call, as a
+  percentage (`MPIRegion.call_spread`/`call_spread_pct`, the `call spread [%]`
+  column of `inspect`/`report`, `--sort call_spread`, `diff --metric
+  call_spread` and the `call_spread`/`call_spread_pct` keys of
+  `results.summary()`). The existing `imbalance` column keeps its documented
+  MPI meaning - the slowest rank's total over the mean rank total - so a
+  first, much slower call or calls of different sizes no longer reads as a
+  straggler rank (#399).
+
 - `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
   example under `scope-profiler run`) instead of raising; the joined block records into that
   run and leaves its finalization to it. Without such a run it is an ordinary session.
