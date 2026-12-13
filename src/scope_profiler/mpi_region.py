@@ -445,8 +445,48 @@ class MPIRegion:
 
     @property
     def rank_imbalance_pct(self) -> float:
-        """Excess of the slowest rank over the mean, as a percentage."""
+        """Excess of the slowest rank over the mean, as a percentage.
+
+        This is the MPI meaning of the word: the per-rank totals of the
+        region, not the individual calls. For the spread of the calls
+        themselves see :attr:`call_spread_pct`.
+        """
         ratio = self.rank_imbalance
+        return (ratio - 1.0) * 100.0 if ratio else 0.0
+
+    @property
+    def call_spread(self) -> float:
+        """Longest call divided by the mean call, over every rank's calls.
+
+        A value of 1.0 means every call took the same time. Values are
+        ``1.0`` (no spread) when no calls were recorded. Unlike
+        :attr:`rank_imbalance`, which compares the ranks' totals, this is a
+        property of the calls: one first, much slower call, or calls of
+        different sizes, raise it even when the ranks' totals are equal.
+        """
+        calls = 0
+        total = 0.0
+        longest = 0.0
+        for region in self._regions.values():
+            if not region.num_calls:
+                continue
+            calls += region.num_calls
+            total += region.total_duration
+            summary = region.stored_summary
+            if summary is not None and "maximum" in summary:
+                # Sampled and aggregate-only regions keep every call in the
+                # stored statistics, while their event arrays hold only some
+                # of the calls (or none).
+                longest = max(longest, float(summary["maximum"]) / NS_PER_SECOND)
+            else:
+                longest = max(longest, region.max_duration)
+        mean = total / calls if calls else 0.0
+        return longest / mean if mean > 0 else 1.0
+
+    @property
+    def call_spread_pct(self) -> float:
+        """Excess of the longest call over the mean call, as a percentage."""
+        ratio = self.call_spread
         return (ratio - 1.0) * 100.0 if ratio else 0.0
 
     @property

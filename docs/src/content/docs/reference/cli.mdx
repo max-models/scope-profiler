@@ -198,8 +198,8 @@ glance.
 usage: scope-profiler inspect [-h] [--include INCLUDE [INCLUDE ...]]
                               [--exclude EXCLUDE [EXCLUDE ...]]
                               [--ranks RANKS [RANKS ...]]
-                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,per_work,name}] [--full]
-                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance,work,per_work} [...]]
+                              [--sort {total,calls,avg,min,max,first,last,std,p50,p95,p99,imbalance,call_spread,per_work,name}] [--full]
+                              [--columns {region,ranks,calls,total,avg,min,max,first,last,std,p50,p95,p99,imbalance,call_spread,work,per_work} [...]]
                               [--source NAME [NAME ...]] [--top N]
                               [--metadata-only | --regions-only]
                               files [files ...]
@@ -236,6 +236,19 @@ Example output:
 <Code code={inspectSummary} lang="text" />
 
 Region durations are in seconds, aggregated over the selected ranks.
+
+Two columns measure spread, and they describe different things.
+`imbalance [%]` is the MPI meaning of the word: the slowest rank's *total*
+time in the region over the mean rank total, minus one. It says whether the
+ranks did unequal amounts of work, not how the calls themselves varied: a
+region called a different number of times on each rank, or with one slow
+first call on every rank, can have even rank totals and still show calls of
+very different sizes. `call spread [%]` is that per-call view - the longest
+call over the mean call, minus one - and the `std`, `p50`, `p95` and `min`/`max`
+columns describe the same distribution. `imbalance` is 0 with a single rank,
+`call spread` with a single call. A high `call spread` with a low `imbalance`
+is a slow call, a first-call warm-up or calls of different sizes, not a
+straggler rank.
 
 ### Time per unit of work
 
@@ -723,7 +736,7 @@ two configs, two job sizes - shows up as a single table.
 usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
                            [--exclude EXCLUDE [EXCLUDE ...]]
                            [--ranks RANKS [RANKS ...]]
-                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,calls,per_work}]
+                           [--metric {total,avg,min,max,p50,p95,p99,imbalance,call_spread,calls,per_work}]
                            [--sort {delta,pct,name}] [--threshold PCT]
                            [--top N]
                            file_a file_b
@@ -734,7 +747,7 @@ usage: scope-profiler diff [-h] [--include INCLUDE [INCLUDE ...]]
 | `--include`       | Only compare regions matching these regex patterns                       |
 | `--exclude`       | Skip regions matching these regex patterns                               |
 | `--ranks`         | Restrict the statistics to these ranks, e.g. `0 2` or `0-3`              |
-| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance`, `calls` or `per_work` (time per unit of reported work, see [Time per unit of work](#time-per-unit-of-work)) |
+| `--metric`        | Statistic to compare: `total` (default), `avg`, `min`, `max`, `p50`, `p95`, `p99`, `imbalance` (slowest rank over the mean rank total), `call_spread` (longest call over the mean call), `calls` or `per_work` (time per unit of reported work, see [Time per unit of work](#time-per-unit-of-work)) |
 | `--sort`          | Order regions by descending `|delta|` (default), descending `|delta %|`, or `name` |
 | `--threshold`     | Only show regions whose absolute percent change is at least this many percent |
 | `--top`           | Print only the first `N` regions in `--sort` order                       |
@@ -1117,7 +1130,7 @@ scope-profiler plot perf_events perf_events_example.h5 \
 | `--stack-children`    | durations  | Split each bar into the region's own (exclusive) time plus one stacked segment per region called directly from it, so a bar shows where its time went. Nesting is reconstructed from timestamps, as in the flame chart; children filtered out of the bars still get a segment. Only `total` and `avg` decompose this way |
 | `--log-scale`         | durations, timeseries, histogram, imbalance, likwid | Logarithmic y-axis |
 | `--bins`             | histogram  | Number of duration bins (default: 30) |
-| `--metric`           | imbalance  | Per-call duration statistic plotted per rank: any of `avg`, `min`, `max`, `total` (default: `total`) |
+| `--metric`           | imbalance  | Statistic plotted per rank: `total` (default, the rank's total time in the region), or the per-call `avg`, `min` or `max` |
 | `--metric`           | likwid     | Name of the LIKWID derived metric or raw event to plot, e.g. `CPI`, `MFlops/s` |
 | `--x`                | speedup, weak_scaling, weak_scaling_efficiency, scaling_efficiency | X-axis: `num_ranks` (default), `num_nodes`, `omp_num_threads`, `total_cores`, or any other metadata field |
 | `--loglog`           | speedup    | Base-2 log-log axes with ticks at powers of two, so that ideal scaling is the diagonal and a wide range of resources stays readable. Needs a numeric `--x` (`num_ranks`, `num_nodes`, `omp_num_threads`, `total_cores`) |

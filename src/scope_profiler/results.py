@@ -264,6 +264,8 @@ class ProfilingResults:
             "p99_duration": region.p99_duration,
             "rank_imbalance": region.rank_imbalance,
             "rank_imbalance_pct": region.rank_imbalance_pct,
+            "call_spread": region.call_spread,
+            "call_spread_pct": region.call_spread_pct,
             # Short aliases match the summary-table column names.
             "p50": region.p50_duration,
             "p95": region.p95_duration,
