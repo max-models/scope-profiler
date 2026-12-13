@@ -439,6 +439,23 @@ def test_write_metadata_creates_attrs_only(tmp_path):
         assert handle["metadata"].attrs["label"] == "run a"
 
 
+def test_write_metadata_stores_rank_placement_as_a_dataset(tmp_path):
+    """Placement is per rank and can outgrow HDF5's attribute limit."""
+    path = tmp_path / "placement.h5"
+    placement = [
+        {"host": 0, "cpus": [0, 1], "numa_nodes": [0], "host_numa_nodes": 2},
+        {"host": 0, "cpus": [2, 3], "numa_nodes": [1], "host_numa_nodes": 2},
+    ]
+    with ProfilingWriter(path, {"rank_placement": placement}) as writer:
+        writer.write_rank(0, payload({"solve": ([0], [2 * NS])}))
+
+    assert read_h5(path).metadata["rank_placement"] == placement
+    assert read_h5(path).rank_placement == placement
+    with h5py.File(path, "r") as handle:
+        assert "rank_placement" not in handle["metadata"].attrs
+        assert handle["metadata/rank_placement"].shape == (2,)
+
+
 def test_ranks_are_read_back_in_rank_order(tmp_path):
     """Pooled statistics sum per-rank arrays in order, so it must be stable.
 

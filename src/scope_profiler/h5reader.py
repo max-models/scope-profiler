@@ -136,6 +136,16 @@ def _decode_attribute(value):
     return value
 
 
+def _read_rank_placement(metadata_group) -> list[dict]:
+    """Per-rank CPU affinity and NUMA nodes from the optional dataset."""
+    dataset = metadata_group.get("rank_placement")
+    if dataset is None:
+        return []
+    from scope_profiler.placement import decode_placement
+
+    return decode_placement(dataset[()].tolist())
+
+
 def _read_likwid_group(group) -> dict:
     """Rebuild the LIKWID results stored under one rank's ``likwid`` group.
 
@@ -549,6 +559,9 @@ def load_h5(file_path: str | Path, verbose: bool = False) -> dict:
                 key: _decode_attribute(value)
                 for key, value in f["metadata"].attrs.items()
             }
+            placement = _read_rank_placement(f["metadata"])
+            if placement:
+                metadata["rank_placement"] = placement
 
         # Schema 2 introduced the shared event columns and schema 3 changed how
         # those columns are encoded, not where they live, so both are read by
@@ -712,6 +725,9 @@ def load_h5_summary(
                 key: _decode_attribute(value)
                 for key, value in h5file["metadata"].attrs.items()
             }
+            placement = _read_rank_placement(h5file["metadata"])
+            if placement:
+                metadata["rank_placement"] = placement
 
         # Small enough to read even here: the lane tables have a row per
         # thread and task, not per event, which is what this reader exists to

@@ -945,6 +945,19 @@ class ProfilingResults:
         return 1 if self._num_ranks == 1 else None
 
     @property
+    def rank_placement(self) -> list[dict]:
+        """Each rank's host, CPU affinity and NUMA node(s), in rank order.
+
+        Empty when the run did not record placement (a file from before it
+        was collected). A ``metadata_detail="minimal"`` run identifies a host
+        by its index (``host``) and keeps the real ``hostname`` only at
+        ``"full"``.
+        """
+        from scope_profiler.placement import decode_placement
+
+        return decode_placement(self.metadata.get("rank_placement"))
+
+    @property
     def has_likwid(self) -> bool:
         """Whether the run recorded LIKWID hardware counter results."""
         return any(self._likwid.values())

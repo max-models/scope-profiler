@@ -390,9 +390,10 @@ def test_finalize_records_the_node_count_once_with_one_collective(
             self.gathered = []
 
         def allgather(self, value):
-            # This rank's host name, plus two ranks on another node.
+            # This rank's placement, plus two ranks on another node.
             self.gathered.append(value)
-            return [value, "other", "other"]
+            other = {**value, "hostname": "other"}
+            return [value, other, other]
 
     file_path = tmp_path / "nodes.h5"
     ProfileManager.setup(file_path=str(file_path))
@@ -403,10 +404,18 @@ def test_finalize_records_the_node_count_once_with_one_collective(
         pass
     results = ProfileManager.finalize(verbose=False, return_results=True)
 
-    assert comm.gathered == [socket.gethostname()]
+    # One collective carries both the node count and the per-rank placement.
+    assert len(comm.gathered) == 1
+    assert comm.gathered[0]["hostname"] == socket.gethostname()
+    assert "cpus" in comm.gathered[0]
     assert results.num_nodes == 2
-    assert read_h5(file_path).metadata["num_nodes"] == 2
-    assert read_h5(file_path).num_nodes == 2
+    assert [entry["host"] for entry in results.rank_placement] == [0, 1, 1]
+    read_back = read_h5(file_path)
+    assert read_back.metadata["num_nodes"] == 2
+    assert read_back.num_nodes == 2
+    assert read_back.rank_placement == results.rank_placement
+    # Minimal metadata names no machine, not even per rank.
+    assert all("hostname" not in entry for entry in read_back.rank_placement)
 
 
 def test_finalize_skips_the_node_count_when_nothing_is_kept():

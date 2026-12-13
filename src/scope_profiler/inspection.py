@@ -94,6 +94,9 @@ def _metadata_sections(metadata: dict) -> list:
         ("Parallelism", take(_PARALLELISM_FIELDS)),
     ]
 
+    # Printed as a grouped summary of its own (see _print_placement), not as
+    # a line of JSON blobs under "Other".
+    remaining.pop("rank_placement", None)
     modules = remaining.pop("modules", None)
 
     slurm = sorted(
@@ -119,7 +122,12 @@ def _print_metadata(metadata: dict, full: bool, stream) -> None:
         return
 
     sections, modules = _metadata_sections(metadata)
-    key_width = max(len(str(key)) for key in metadata)
+    # Placement has a section of its own (see _print_placement), so it does
+    # not set the width of the metadata key column.
+    key_width = max(
+        (len(str(key)) for key in metadata if key != "rank_placement"),
+        default=0,
+    )
 
     print("Metadata", file=stream)
     for title, entries in sections:
@@ -137,6 +145,36 @@ def _print_metadata(metadata: dict, full: bool, stream) -> None:
             print(f"    {module}", file=stream)
         if not modules:
             print("    (none loaded)", file=stream)
+    print(file=stream)
+
+
+def _print_placement(results, stream) -> None:
+    """Print where the ranks ran: ranks per host and NUMA node, and warnings."""
+    entries = results.rank_placement
+    if not entries:
+        return
+    from scope_profiler.placement import host_label, number_ranges, placement_report
+
+    report = placement_report(entries)
+    print(
+        f"Placement ({len(entries)} rank(s) on {len(report['hosts'])} host(s))",
+        file=stream,
+    )
+    for host in report["hosts"]:
+        nodes = host["numa"]
+        print(
+            f"  {host_label(host)}: {len(host['ranks'])} rank(s) "
+            f"(ranks {number_ranges(host['ranks'])}), "
+            f"{len(nodes) or 'no'} NUMA node(s)",
+            file=stream,
+        )
+        for node, ranks in sorted(nodes.items()):
+            print(
+                f"    node {node}: {len(ranks)} rank(s) (ranks {number_ranges(ranks)})",
+                file=stream,
+            )
+    for warning in report["warnings"]:
+        print(f"  ! {warning}", file=stream)
     print(file=stream)
 
 
@@ -363,6 +401,7 @@ def inspect_file(
 
     if show_metadata:
         _print_metadata(results.metadata, full=full, stream=stream)
+        _print_placement(results, stream)
 
     if show_regions:
         rows = region_rows(

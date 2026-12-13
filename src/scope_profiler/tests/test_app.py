@@ -664,10 +664,14 @@ def test_finalize_writes_global_metadata(tmp_path):
 
     results = read_h5(file_path)
     # read_h5 exposes the same fields, decoded into plain Python types
-    # (list-valued attributes come back from h5py as numpy arrays).
-    assert results.metadata.keys() == attrs.keys()
+    # (list-valued attributes come back from h5py as numpy arrays). Placement
+    # is a dataset beside the attributes, not an attribute.
+    assert results.metadata.keys() == attrs.keys() | {"rank_placement"}
     assert results.metadata["hostname"] == attrs["hostname"]
     assert isinstance(results.metadata["modules"], list)
+    assert len(results.rank_placement) == 1
+    assert results.rank_placement[0]["host"] == 0
+    assert results.rank_placement[0]["hostname"] == socket.gethostname()
 
 
 def test_deactivate_file_output_writes_nothing(tmp_path):
