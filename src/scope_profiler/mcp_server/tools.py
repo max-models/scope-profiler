@@ -230,6 +230,10 @@ def inspect_profile(
 
     payload = _profile_headline(results)
     payload["metadata"] = _metadata_payload(results, full=full_metadata)
+    if results.rank_placement:
+        from scope_profiler.placement import placement_report
+
+        payload["placement"] = placement_report(results.rank_placement)
     payload["regions"] = {
         "sort": sort,
         "returned": len(limited),

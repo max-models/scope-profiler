@@ -21,6 +21,15 @@
   first, much slower call or calls of different sizes no longer reads as a
   straggler rank (#399).
 
+- Each rank's placement is recorded in the profile: CPU affinity
+  (`os.sched_getaffinity`), the NUMA node(s) of those CPUs and how many the
+  host has, and the host name at `metadata_detail="full"` (a minimal run keeps
+  a host index, since it names no machine). `inspect` groups the ranks by host
+  and NUMA node and warns when the ranks of one host sit on fewer NUMA nodes
+  than it has while others are idle, or when several ranks share a CPU; the
+  records are `results.rank_placement`. The node count now comes from the same
+  single collective that gathers the placement (#400).
+
 - `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
   example under `scope-profiler run`) instead of raising; the joined block records into that
   run and leaves its finalization to it. Without such a run it is an ordinary session.

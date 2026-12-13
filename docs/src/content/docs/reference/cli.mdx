@@ -250,6 +250,30 @@ columns describe the same distribution. `imbalance` is 0 with a single rank,
 is a slow call, a first-call warm-up or calls of different sizes, not a
 straggler rank.
 
+### Where the ranks ran
+
+Every run records each rank's CPU affinity (`os.sched_getaffinity`), the NUMA
+node(s) of those CPUs, and how many NUMA nodes its host has; a
+`metadata_detail="full"` run also names the host. `inspect` groups them by
+host, so a placement problem shows up next to the timings:
+
+```text
+Placement (16 rank(s) on 1 host(s))
+  host 0: 16 rank(s) (ranks 0-15), 1 NUMA node(s)
+    node 0: 16 rank(s) (ranks 0-15)
+  ! host 0: its 16 rank(s) sit on 1 of its 4 NUMA nodes; node(s) 1-3 are idle
+  ! host 0: 16 CPU(s) are shared by more than one rank (CPU 0 by ranks 0-15)
+```
+
+The first warning is the packing `mpirun --bind-to core -n 16` produces on a
+four-socket node: all ranks on one socket, the other three idle. The second
+appears when several ranks are bound to the same CPU, as oversubscription
+does. A `metadata_detail="minimal"` run (the default) identifies a host by its
+index, `host 0`, because it promises that no machine is named anywhere in the
+file; `"full"` prints the host name instead. `num_nodes` is counted from the
+same placement, so the run needs one small collective at `finalize()`.
+The records are available from Python as `results.rank_placement`.
+
 ### Time per unit of work
 
 A region that reports how much work its calls did - particles pushed, cells

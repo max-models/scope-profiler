@@ -2,7 +2,9 @@
 
 Metadata is gathered on every rank but only rank 0's copy is persisted (see
 ``ProfileManager.finalize``), so it describes the run as a whole. Per-task
-values such as ``SLURM_PROCID`` therefore reflect rank 0.
+values such as ``SLURM_PROCID`` therefore reflect rank 0. The one exception is
+``rank_placement`` (see :mod:`scope_profiler.placement`), which finalize
+gathers from every rank.
 """
 
 import ctypes
