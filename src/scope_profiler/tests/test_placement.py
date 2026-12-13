@@ -58,7 +58,7 @@ def test_prepare_placement_replaces_host_names_with_indices():
 
 
 def test_affinity_falls_back_to_none_when_the_os_cannot_report_it(monkeypatch):
-    import scope_profiler.placement as placement
+    from scope_profiler import placement
 
     monkeypatch.delattr(placement.os, "sched_getaffinity", raising=False)
     assert placement._affinity_cpus() is None
@@ -71,7 +71,7 @@ def test_affinity_falls_back_to_none_when_the_os_cannot_report_it(monkeypatch):
 
 
 def test_sysfs_failures_leave_the_nodes_unknown(monkeypatch):
-    import scope_profiler.placement as placement
+    from scope_profiler import placement
 
     assert placement._numa_nodes(None) == []
 
