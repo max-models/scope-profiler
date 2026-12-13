@@ -30,6 +30,15 @@
   records are `results.rank_placement`. The node count now comes from the same
   single collective that gathers the placement (#400).
 
+- `region(..., collective=comm)` splits the wait before an MPI collective
+  from the collective itself: entering the region first calls
+  `comm.Barrier()` inside a region named `<name>.wait`, then times the body as
+  `<name>`, so `inspect` shows the time a rank spent waiting for the slowest
+  one next to the work. Opt-in and off by default, because the extra barrier
+  is a synchronisation the program would not otherwise do; a
+  `ProfiledMPIComm` is unwrapped so the barrier is not recorded twice, and it
+  composes with `work=`. The MPI guide has an example (#401).
+
 - `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
   example under `scope-profiler run`) instead of raising; the joined block records into that
   run and leaves its finalization to it. Without such a run it is an ordinary session.

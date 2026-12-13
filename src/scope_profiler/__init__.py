@@ -44,6 +44,7 @@ from scope_profiler.profile_io import (
     write_profile,
 )
 from scope_profiler.profile_manager import (
+    CollectiveRegion,
     ProfileManager,
     ProfilingRun,
     RegionFactory,
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CallArrays",
+    "CollectiveRegion",
     "CorruptProfileError",
     "EventDataUnavailableError",
     "GPUOptions",
