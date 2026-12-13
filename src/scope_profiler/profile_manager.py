@@ -455,6 +455,9 @@ class CollectiveRegion:
             )
         return barrier
 
+    def __getattr__(self, name):
+        return getattr(self._region, name)
+
     def __enter__(self):
         barrier = self._barrier()
         if self._wait_region is None:
@@ -470,9 +473,6 @@ class CollectiveRegion:
 
     def __exit__(self, exc_type, exc_value, traceback):
         return self._region.__exit__(exc_type, exc_value, traceback)
-
-    def __getattr__(self, name):
-        return getattr(self._region, name)
 
 
 class ProfileManager:
