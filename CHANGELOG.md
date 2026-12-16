@@ -11,6 +11,12 @@
 
 ### Added
 
+- `scope_profiler.system_monitor.SystemMonitor`: the machine's CPU (total and per core), this
+  process's CPU and memory, the system memory and the load of an NVIDIA GPU (NVML) or the MLX
+  memory on Apple silicon in one `sample()`, for a live dashboard or a log; the `system-monitor`
+  and `nvml` extras bring psutil and nvidia-ml-py, and each reading is optional. picnic's GUI
+  system panel uses it.
+
 - `call_spread` separates the spread of a region's calls from the load
   imbalance of the ranks: the longest call over the mean call, as a
   percentage (`MPIRegion.call_spread`/`call_spread_pct`, the `call spread [%]`

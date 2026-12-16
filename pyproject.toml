@@ -56,6 +56,16 @@ optional-dependencies.nvtx = [
   "nvtx",
 ]
 
+# the load of the CPU and the memory (scope_profiler.system_monitor)
+optional-dependencies.system-monitor = [
+  "psutil",
+]
+
+# the load of an NVIDIA GPU, with the system-monitor extra
+optional-dependencies.nvml = [
+  "nvidia-ml-py",
+]
+
 optional-dependencies.mcp = [
   "mcp>=1.6.0,<2.0.0",
 ]
