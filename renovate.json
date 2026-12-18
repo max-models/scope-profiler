@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    "github>max-models/starlight-theme:renovate-preset"
+    "github>max-models/maxpages:renovate-preset"
   ],
   "baseBranchPatterns": [
     "devel"

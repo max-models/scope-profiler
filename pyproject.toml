@@ -113,7 +113,7 @@ optional-dependencies.dev = [
   "ruff >= 0.17, < 0.18",
   "scope-profiler[docs,fortran,line-profiler,mcp,mpi,notebook,nvtx,pproc,test,tui]",
 ]
-# The docs site (docs/, @max-models/starlight-theme): griffe reads the API reference, and
+# The docs site (docs/, @max-models/maxpages): griffe reads the API reference, and
 # nbclient/nbformat/ipykernel run the tutorials, which use the extras below.
 optional-dependencies.docs = [
   "griffe",

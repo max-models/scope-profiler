@@ -146,7 +146,7 @@ pip install "scope-profiler[notebook]"
 
 The hosted documentation is an [Astro](https://astro.build/) +
 [Starlight](https://starlight.astro.build/) site in `docs/`, set up with
-the shared [starlight-theme](https://github.com/max-models/starlight-theme).
+the shared [maxpages](https://github.com/max-models/maxpages).
 It needs Node 22 or newer, an MPI implementation (`mpirun`) for the MPI
 examples, and the `docs` extra:
 
