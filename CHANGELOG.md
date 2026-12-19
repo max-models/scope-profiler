@@ -11,6 +11,12 @@
 
 ### Added
 
+- One HDF5 file for an MPI C++ run, with no `import-native`: `sp::mpi::finalize(comm)` in
+  `scope_profiler_mpi.hpp` gathers every rank's regions to rank 0, which writes `<prefix>.h5`
+  in the multi-rank layout of a Python MPI run. With `SCOPE_PROFILER_NATIVE_PREFIX` the program
+  needs no `sp_init()` either. The C halves are `sp_profiler_finalize_to_buffer()` and
+  `sp_write_merged_profile()`; a build without HDF5 keeps writing one file per rank.
+
 - Native regions are collected by themselves. The C/C++ default context starts on its first
   region when `SCOPE_PROFILER_NATIVE_PREFIX` is set (rank from `SCOPE_PROFILER_NATIVE_RANK` or
   the MPI launcher) and writes at exit, so a program needs no `sp_init()`. A Python run sets it

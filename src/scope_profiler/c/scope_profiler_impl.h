@@ -2204,6 +2204,434 @@ static int export_region(const sp_profiler *profiler, int id, sp_export *out)
 }
 
 /* Write a length-prefixed string; 0 on success. */
+/* ---------------------------------------------------------------------- */
+/* Parts: one rank's profile, as the HDF5 writer and the MPI gather see it. */
+/* ---------------------------------------------------------------------- */
+
+/* One region of one rank. The pointers belong to whoever built the part: a
+ * profiler's exports (sp_profiler_part()) or a received buffer
+ * (sp_part_from_buffer()). */
+typedef struct {
+    const char *name;
+    const char *source_file; /* NULL where unknown */
+    const char *tag;         /* NULL for none */
+    int64_t source_line;     /* -1 where unknown */
+    sp_stats_ns stats;       /* every completed call, kept or not */
+    int64_t count;           /* events */
+    const int64_t *starts;
+    const int64_t *ends;
+    const int32_t *threads;  /* row of this rank's thread table */
+    const double *work;      /* NULL when no call reported any */
+} sp_part_region;
+
+/* One thread of one rank: a row of the thread table. Times in ns, on the
+ * shared clock (not yet relative to the run's start). */
+typedef struct {
+    const char *name;
+    int64_t ident;
+    int64_t native_id;
+    int64_t start_ns;
+    int64_t end_ns; /* -1 while alive */
+    int64_t cpu_ns; /* -1 if unknown */
+} sp_part_thread;
+
+typedef struct {
+    int rank;
+    double overhead_ns;
+    int n_regions;
+    sp_part_region *regions;
+    int n_threads;
+    sp_part_thread *threads;
+    /* Storage the part owns: the exports it was built from, or nothing. */
+    sp_export *exports;
+    char *thread_names;
+} sp_part;
+
+static void part_free(sp_part *part)
+{
+    int i;
+
+    if (part->exports != NULL) {
+        for (i = 0; i < part->n_regions; ++i) {
+            export_free(&part->exports[i]);
+        }
+    }
+    free(part->exports);
+    free(part->regions);
+    free(part->threads);
+    free(part->thread_names);
+    memset(part, 0, sizeof(*part));
+}
+
+/* Build a profiler's part: its regions with output, merged across threads,
+ * and its thread table. Call with the clock calibrated (write_output() and
+ * sp_profiler_finalize_to_buffer() do). 0 on success, else out of memory. */
+static int sp_profiler_part(sp_profiler *profiler, sp_part *part)
+{
+    int i;
+    int l;
+
+    memset(part, 0, sizeof(*part));
+    part->rank = profiler->rank_id;
+    part->overhead_ns = sp_call_overhead_ns();
+    if (profiler->n_regions > 0) {
+        part->exports = (sp_export *)calloc((size_t)profiler->n_regions, sizeof(sp_export));
+        part->regions =
+            (sp_part_region *)calloc((size_t)profiler->n_regions, sizeof(sp_part_region));
+        if (part->exports == NULL || part->regions == NULL) {
+            part_free(part);
+            return 1;
+        }
+    }
+    for (i = 0; i < profiler->n_regions; ++i) {
+        sp_export *out;
+        sp_part_region *region;
+
+        if (!region_has_output(profiler, i)) {
+            continue;
+        }
+        out = &part->exports[part->n_regions];
+        if (export_region(profiler, i, out) != 0) {
+            part_free(part);
+            return 1;
+        }
+        region = &part->regions[part->n_regions];
+        region->name = out->def->name;
+        region->source_file = out->def->source_file;
+        region->tag = out->def->tag;
+        region->source_line = out->def->source_file != NULL ? out->def->source_line : -1;
+        region->stats = out->stats;
+        region->count = out->count;
+        region->starts = out->starts;
+        region->ends = out->ends;
+        region->threads = out->threads;
+        region->work = out->work;
+        part->n_regions += 1;
+    }
+
+    pthread_mutex_lock(&profiler->lock);
+    part->n_threads = profiler->n_lanes;
+    part->threads = (sp_part_thread *)calloc(
+        (size_t)(profiler->n_lanes > 0 ? profiler->n_lanes : 1), sizeof(sp_part_thread));
+    part->thread_names = (char *)calloc(
+        (size_t)(profiler->n_lanes > 0 ? profiler->n_lanes : 1), SP_THREAD_NAME);
+    if (part->threads == NULL || part->thread_names == NULL) {
+        pthread_mutex_unlock(&profiler->lock);
+        part_free(part);
+        return 1;
+    }
+    for (l = 0; l < profiler->n_lanes; ++l) {
+        const sp_lane *lane = profiler->lanes[l];
+        char *name = part->thread_names + (size_t)l * SP_THREAD_NAME;
+
+        memcpy(name, lane->name, SP_THREAD_NAME);
+        name[SP_THREAD_NAME - 1] = '\0';
+        part->threads[l].name = name;
+        part->threads[l].ident = (int64_t)(uintptr_t)lane->thread;
+        part->threads[l].native_id = lane->native_id;
+        part->threads[l].start_ns = lane->start_ns;
+        part->threads[l].end_ns = SP_LOAD(((sp_lane *)lane)->end_ns);
+        part->threads[l].cpu_ns = lane_cpu_ns(lane);
+    }
+    pthread_mutex_unlock(&profiler->lock);
+    return 0;
+}
+
+/* The buffer layout of a part, for sending it to another rank of the same
+ * program: native byte order and sizes, every field 8-byte aligned.
+ *
+ *     char[8]   "SPPART1\0"
+ *     int64     rank, number of threads, number of regions
+ *     float64   overhead_ns
+ *     per thread:  string name; int64 ident, native_id, start_ns, end_ns, cpu_ns
+ *     per region:  string name, source_file, tag; int64 source_line;
+ *                  sp_stats_ns; int64 count, has_work;
+ *                  int64[count] starts, ends; int32[count] threads (padded);
+ *                  float64[count] work (only if has_work)
+ *
+ * A string is an int64 length (-1 for NULL) and its bytes, padded to 8. */
+#define SP_PART_MAGIC "SPPART1"
+
+typedef struct {
+    unsigned char *data;
+    size_t size;
+    size_t capacity;
+    int failed;
+} sp_buffer;
+
+static void buffer_put(sp_buffer *buffer, const void *bytes, size_t length)
+{
+    size_t padded = (length + 7u) & ~(size_t)7u;
+
+    if (buffer->failed) {
+        return;
+    }
+    if (buffer->size + padded > buffer->capacity) {
+        size_t capacity = buffer->capacity > 0 ? buffer->capacity : 4096;
+        unsigned char *bigger;
+
+        while (capacity < buffer->size + padded) {
+            capacity *= 2;
+        }
+        bigger = (unsigned char *)realloc(buffer->data, capacity);
+        if (bigger == NULL) {
+            buffer->failed = 1;
+            return;
+        }
+        buffer->data = bigger;
+        buffer->capacity = capacity;
+    }
+    if (length > 0) {
+        memcpy(buffer->data + buffer->size, bytes, length);
+    }
+    memset(buffer->data + buffer->size + length, 0, padded - length);
+    buffer->size += padded;
+}
+
+static void buffer_int(sp_buffer *buffer, int64_t value)
+{
+    buffer_put(buffer, &value, sizeof(value));
+}
+
+static void buffer_string(sp_buffer *buffer, const char *text)
+{
+    buffer_int(buffer, text != NULL ? (int64_t)strlen(text) : -1);
+    if (text != NULL) {
+        buffer_put(buffer, text, strlen(text));
+    }
+}
+
+static int part_to_buffer(const sp_part *part, void **out, size_t *size)
+{
+    sp_buffer buffer = {NULL, 0, 0, 0};
+    double overhead = part->overhead_ns;
+    int i;
+
+    buffer_put(&buffer, SP_PART_MAGIC, 8);
+    buffer_int(&buffer, part->rank);
+    buffer_int(&buffer, part->n_threads);
+    buffer_int(&buffer, part->n_regions);
+    buffer_put(&buffer, &overhead, sizeof(overhead));
+    for (i = 0; i < part->n_threads; ++i) {
+        const sp_part_thread *thread = &part->threads[i];
+
+        buffer_string(&buffer, thread->name);
+        buffer_int(&buffer, thread->ident);
+        buffer_int(&buffer, thread->native_id);
+        buffer_int(&buffer, thread->start_ns);
+        buffer_int(&buffer, thread->end_ns);
+        buffer_int(&buffer, thread->cpu_ns);
+    }
+    for (i = 0; i < part->n_regions; ++i) {
+        const sp_part_region *region = &part->regions[i];
+        size_t count = (size_t)region->count;
+
+        buffer_string(&buffer, region->name);
+        buffer_string(&buffer, region->source_file);
+        buffer_string(&buffer, region->tag);
+        buffer_int(&buffer, region->source_line);
+        buffer_put(&buffer, &region->stats, sizeof(region->stats));
+        buffer_int(&buffer, region->count);
+        buffer_int(&buffer, region->work != NULL);
+        buffer_put(&buffer, region->starts, count * sizeof(int64_t));
+        buffer_put(&buffer, region->ends, count * sizeof(int64_t));
+        buffer_put(&buffer, region->threads, count * sizeof(int32_t));
+        if (region->work != NULL) {
+            buffer_put(&buffer, region->work, count * sizeof(double));
+        }
+    }
+    if (buffer.failed) {
+        free(buffer.data);
+        return 1;
+    }
+    *out = buffer.data;
+    *size = buffer.size;
+    return 0;
+}
+
+/* Reading a part back is only needed by the merged HDF5 writer. */
+#ifdef SP_USE_HDF5
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    size_t at;
+    int failed;
+} sp_reader;
+
+static const void *reader_take(sp_reader *reader, size_t length)
+{
+    size_t padded = (length + 7u) & ~(size_t)7u;
+    const void *here;
+
+    if (reader->failed || padded < length || reader->size - reader->at < padded) {
+        reader->failed = 1;
+        return NULL;
+    }
+    here = reader->data + reader->at;
+    reader->at += padded;
+    return here;
+}
+
+static int64_t reader_int(sp_reader *reader)
+{
+    int64_t value = 0;
+    const void *here = reader_take(reader, sizeof(value));
+
+    if (here != NULL) {
+        memcpy(&value, here, sizeof(value));
+    }
+    return value;
+}
+
+/* A string of the buffer. Its bytes are followed by padding, not a NUL, so
+ * it is copied, NUL-terminated, into `strings` at `*offset`. Returns 1 for a
+ * string, 0 for NULL, -1 for a malformed buffer. */
+static int reader_string(sp_reader *reader, sp_buffer *strings, size_t *offset)
+{
+    int64_t length = reader_int(reader);
+    const char *bytes;
+
+    if (reader->failed) {
+        return -1;
+    }
+    if (length < 0) {
+        return 0;
+    }
+    bytes = (const char *)reader_take(reader, (size_t)length);
+    if (bytes == NULL) {
+        return -1;
+    }
+    *offset = strings->size;
+    buffer_put(strings, bytes, (size_t)length);
+    buffer_put(strings, "", 1);
+    return strings->failed ? -1 : 1;
+}
+
+/* Read a part back from a buffer made by part_to_buffer(). The arrays point
+ * into `data`, which must outlive the part and be 8-byte aligned (malloc'd
+ * memory is); the strings are copied. 0 on success. */
+static int part_from_buffer(const void *data, size_t size, sp_part *part)
+{
+    sp_reader reader;
+    sp_buffer strings = {NULL, 0, 0, 0};
+    size_t *thread_names = NULL;
+    size_t (*region_strings)[3] = NULL;
+    const char *magic;
+    int64_t n_threads;
+    int64_t n_regions;
+    const void *overhead;
+    int64_t i;
+    int k;
+
+    memset(part, 0, sizeof(*part));
+    reader.data = (const unsigned char *)data;
+    reader.size = size;
+    reader.at = 0;
+    reader.failed = ((uintptr_t)data % 8) != 0;
+    magic = (const char *)reader_take(&reader, 8);
+    if (magic == NULL || memcmp(magic, SP_PART_MAGIC, 8) != 0) {
+        return 1;
+    }
+    part->rank = (int)reader_int(&reader);
+    n_threads = reader_int(&reader);
+    n_regions = reader_int(&reader);
+    overhead = reader_take(&reader, sizeof(double));
+    if (reader.failed || n_threads < 0 || n_regions < 0 || n_threads > (int64_t)size ||
+        n_regions > (int64_t)size) {
+        return 1;
+    }
+    memcpy(&part->overhead_ns, overhead, sizeof(double));
+    part->n_threads = (int)n_threads;
+    part->n_regions = (int)n_regions;
+    part->threads = (sp_part_thread *)calloc((size_t)(n_threads > 0 ? n_threads : 1), sizeof(sp_part_thread));
+    part->regions = (sp_part_region *)calloc((size_t)(n_regions > 0 ? n_regions : 1), sizeof(sp_part_region));
+    thread_names = (size_t *)calloc((size_t)(n_threads > 0 ? n_threads : 1), sizeof(size_t));
+    region_strings = (size_t (*)[3])calloc((size_t)(n_regions > 0 ? n_regions : 1), sizeof(*region_strings));
+    if (part->threads == NULL || part->regions == NULL || thread_names == NULL ||
+        region_strings == NULL) {
+        reader.failed = 1;
+        goto done;
+    }
+    for (i = 0; i < n_threads && !reader.failed; ++i) {
+        sp_part_thread *thread = &part->threads[i];
+
+        if (reader_string(&reader, &strings, &thread_names[i]) != 1) {
+            reader.failed = 1;
+        }
+        thread->ident = reader_int(&reader);
+        thread->native_id = reader_int(&reader);
+        thread->start_ns = reader_int(&reader);
+        thread->end_ns = reader_int(&reader);
+        thread->cpu_ns = reader_int(&reader);
+    }
+    for (i = 0; i < n_regions && !reader.failed; ++i) {
+        sp_part_region *region = &part->regions[i];
+        const void *stats;
+        int64_t count;
+        int64_t has_work;
+
+        for (k = 0; k < 3; ++k) {
+            int found = reader_string(&reader, &strings, &region_strings[i][k]);
+
+            if (found < 0 || (k == 0 && found == 0)) {
+                reader.failed = 1; /* malformed, or a region without a name */
+            } else if (found == 0) {
+                region_strings[i][k] = (size_t)-1;
+            }
+        }
+        region->source_line = reader_int(&reader);
+        stats = reader_take(&reader, sizeof(sp_stats_ns));
+        count = reader_int(&reader);
+        has_work = reader_int(&reader);
+        if (stats == NULL || count < 0 || count > (int64_t)size) {
+            reader.failed = 1;
+            break;
+        }
+        memcpy(&region->stats, stats, sizeof(sp_stats_ns));
+        region->count = count;
+        region->starts = (const int64_t *)reader_take(&reader, (size_t)count * sizeof(int64_t));
+        region->ends = (const int64_t *)reader_take(&reader, (size_t)count * sizeof(int64_t));
+        region->threads = (const int32_t *)reader_take(&reader, (size_t)count * sizeof(int32_t));
+        if (has_work) {
+            region->work = (const double *)reader_take(&reader, (size_t)count * sizeof(double));
+        }
+    }
+    if (strings.failed) {
+        reader.failed = 1;
+    }
+    if (!reader.failed) {
+        /* `strings` is final: turn the offsets into pointers. */
+        part->thread_names = (char *)strings.data;
+        strings.data = NULL;
+        for (i = 0; i < n_threads; ++i) {
+            part->threads[i].name = part->thread_names + thread_names[i];
+        }
+        for (i = 0; i < n_regions; ++i) {
+            part->regions[i].name = part->thread_names + region_strings[i][0];
+            part->regions[i].source_file =
+                region_strings[i][1] == (size_t)-1 ? NULL : part->thread_names + region_strings[i][1];
+            part->regions[i].tag =
+                region_strings[i][2] == (size_t)-1 ? NULL : part->thread_names + region_strings[i][2];
+        }
+    }
+done:
+    free(strings.data);
+    free(thread_names);
+    free(region_strings);
+    if (reader.failed) {
+        part_free(part);
+        return 1;
+    }
+    return 0;
+}
+
+#endif /* SP_USE_HDF5 */
+
+SP_IMPL_API const char *sp_profiler_output_prefix(const sp_profiler *profiler)
+{
+    return profiler != NULL ? profiler->output_prefix : NULL;
+}
+
 static int write_text(FILE *out, const char *text)
 {
     int32_t length = (int32_t)strlen(text);
@@ -2694,6 +3122,67 @@ SP_IMPL_API int sp_profiler_finalize(sp_profiler *profiler)
     release_buffers(profiler);
     return failed;
 }
+
+SP_IMPL_API int sp_profiler_finalize_to_buffer(
+    sp_profiler *profiler,
+    void **buffer,
+    size_t *size)
+{
+    sp_part part;
+    int failed;
+
+    if (buffer == NULL || size == NULL) {
+        return SP_ERR_INACTIVE;
+    }
+    *buffer = NULL;
+    *size = 0;
+    if (profiler == NULL || !profiler->active) {
+        return SP_ERR_INACTIVE;
+    }
+    pthread_mutex_lock(&profiler->lock);
+    calibrate(profiler);
+    profiler->rate_frozen = 1;
+    pthread_mutex_unlock(&profiler->lock);
+
+    failed = sp_profiler_part(profiler, &part) != 0;
+    if (!failed) {
+        failed = part_to_buffer(&part, buffer, size) != 0;
+        part_free(&part);
+    }
+    if (failed) {
+        fprintf(stderr, "scope_profiler: out of memory packing the profile\n");
+        set_error(profiler, SP_ERR_NO_MEMORY);
+    }
+#ifdef SP_HAVE_SAMPLING
+    if (g_sampled == profiler) {
+        /* The samples stay with the rank: the gather carries regions only. */
+        sp_profiler_stop_sampling(profiler);
+        g_sampled = NULL;
+        g_sample_count = 0;
+        g_sample_hz_used = 0;
+    }
+#endif
+    profiler->active = 0;
+    release_buffers(profiler);
+    return failed ? SP_ERR_NO_MEMORY : SP_OK;
+}
+
+#ifndef SP_USE_HDF5
+SP_IMPL_API int sp_write_merged_profile(
+    const char *path,
+    const char *label,
+    const void *const *buffers,
+    const size_t *sizes,
+    int count)
+{
+    (void)path;
+    (void)label;
+    (void)buffers;
+    (void)sizes;
+    (void)count;
+    return SP_ERR_UNSUPPORTED;
+}
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Global convenience API: delegates to a hidden default sp_profiler.      */

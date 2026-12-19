@@ -633,6 +633,40 @@ import does not fold a previous result back into the next one.
 With one rank there is nothing to merge: an HDF5 build's output file is the
 profile, and `import-native` is only worth running to rename it.
 
+### One file at finalize
+
+In C++ with an HDF5 build, `sp::mpi::finalize()` from `scope_profiler_mpi.hpp`
+replaces `sp_finalize()` and the merge step: every rank packs its regions, rank
+0 gathers them and writes one profile, `<prefix>.h5`, in the layout of a Python
+MPI run. Together with [Starting without sp_init](#starting-without-sp_init)
+the program holds only its regions and this one call:
+
+```cpp
+#include "scope_profiler_mpi.hpp"
+
+int main(int argc, char **argv)
+{
+    MPI_Init(&argc, &argv);
+    // ... SP_PROFILE_SCOPE("step") wherever it is needed ...
+    sp::mpi::finalize();          // collective: writes profile.h5 on rank 0
+    MPI_Finalize();
+}
+```
+
+```bash
+SCOPE_PROFILER_NATIVE_PREFIX=profile mpirun -n 128 ./simulation
+scope-profiler plot default profile.h5 -o figures
+```
+
+It is collective, and returns the same status on every rank. Where it cannot
+merge — a build without HDF5, or a rank whose profiler is not running or was
+set to the trace format — every rank writes its own file as `sp_finalize()`
+does, for `import-native` afterwards. The packed profiles of all ranks
+together must stay below 2 GiB (MPI's int counts); a larger run is refused
+with a message rather than truncated. Line samples stay per rank. In C, the
+two halves are `sp_profiler_finalize_to_buffer()` and
+`sp_write_merged_profile()`, for a gather of your own.
+
 ## Python calling C
 
 The case this is really for. Compile the kernels and the profiler into one

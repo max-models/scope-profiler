@@ -75,6 +75,7 @@
 #ifndef SCOPE_PROFILER_H
 #define SCOPE_PROFILER_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -504,6 +505,29 @@ const char *sp_output_path(void);
 
 /* sp_profiler_finalize() against the default context. */
 int sp_finalize(void);
+
+/* One file for a whole MPI run, without a merge step.
+ *
+ * sp_profiler_finalize_to_buffer() ends `profiler` like sp_profiler_finalize()
+ * but writes nothing: it packs the regions, their events and the thread table
+ * into a malloc()ed buffer (free() it), for sending to another rank of the
+ * same program. sp_write_merged_profile() then writes the buffers of every
+ * rank to `path` as one profile, in the multi-rank layout of a Python MPI
+ * run - no `scope-profiler import-native` needed. It needs an SP_USE_HDF5
+ * build (SP_ERR_UNSUPPORTED otherwise), and the buffers must come from the
+ * same build. `label` names the run (NULL for none). Both return an
+ * sp_status; scope_profiler_mpi.hpp's sp::mpi::finalize() does the gather.
+ * The line samples of sp_start_sampling() are not carried. */
+int sp_profiler_finalize_to_buffer(sp_profiler *profiler, void **buffer, size_t *size);
+int sp_write_merged_profile(
+    const char *path,
+    const char *label,
+    const void *const *buffers,
+    const size_t *sizes,
+    int count);
+
+/* The prefix the profiler was created with (NULL for a NULL profiler). */
+const char *sp_profiler_output_prefix(const sp_profiler *profiler);
 
 /* Starting without sp_init().
  *
