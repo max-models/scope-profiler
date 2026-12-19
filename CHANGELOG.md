@@ -11,6 +11,14 @@
 
 ### Added
 
+- Native regions are collected by themselves. The C/C++ default context starts on its first
+  region when `SCOPE_PROFILER_NATIVE_PREFIX` is set (rank from `SCOPE_PROFILER_NATIVE_RANK` or
+  the MPI launcher) and writes at exit, so a program needs no `sp_init()`. A Python run sets it
+  at `setup()` and calls the new `sp_handoff()` of every loaded library at `finalize()`, so a
+  Python application calling instrumented C or C++ code (ctypes, pybind11, nanobind) gets one
+  file with both languages without `sp_init()`, `sp_finalize()`, `native_traces=` or
+  `scope-profiler import-native`. `setup(native_regions=False)` turns it off.
+
 - `scope_profiler.system_monitor.SystemMonitor`: the machine's CPU (total and per core), this
   process's CPU and memory, the system memory and the load of an NVIDIA GPU (NVML) or the MLX
   memory on Apple silicon in one `sample()`, for a live dashboard or a log; the `system-monitor`

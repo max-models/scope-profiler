@@ -93,6 +93,9 @@ HDF5 chunk; enables chunked partial reads even without compression. \|
 \| `enable_tags` \| `list[str]` or `None` \| `None` \| Opt-in region
 tags to record, such as a library's own instrumentation; `"*"` enables
 all of them. See below. \|
+\| `native_regions` \| `bool` \| `True` \| Collect the regions of C and
+C++ libraries loaded into the process without `sp_init()` or
+`native_traces=`; see the C and C++ guide. \|
 \| `label` \| `str` \| `None` \| Short name for the run, used by
 post-processing wherever a run has to be named. See below. \| \|
 `capture_region_source`\| `bool` \| `False` \| Record where each region

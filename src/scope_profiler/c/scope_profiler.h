@@ -505,8 +505,41 @@ const char *sp_output_path(void);
 /* sp_profiler_finalize() against the default context. */
 int sp_finalize(void);
 
+/* Starting without sp_init().
+ *
+ * When the environment sets SCOPE_PROFILER_NATIVE_PREFIX, the default context
+ * starts itself on its first use - the first sp_region*() call, or the first
+ * SP_PROFILE_SCOPE in C++ - as if sp_init(prefix, rank) had been called, and
+ * writes its output when the process exits. The rank is read from
+ * SCOPE_PROFILER_NATIVE_RANK, else from the MPI launcher (OMPI_COMM_WORLD_RANK,
+ * PMI_RANK, PMIX_RANK, MV2_COMM_WORLD_RANK, SLURM_PROCID), else 0. So a
+ * program needs only its regions:
+ *
+ *     SCOPE_PROFILER_NATIVE_PREFIX=profile ./program   # profile_rank00000.h5
+ *
+ * An explicit sp_init() always wins: it is never replaced by an automatic
+ * start, and one made before the first use leaves the variable unread. With
+ * SCOPE_PROFILER_NATIVE_PID also set, only the process with that id starts,
+ * so child processes that inherit the environment stay off.
+ *
+ * This is how the Python API collects the native regions of a library loaded
+ * into a profiled Python process: setup() sets these variables, and
+ * finalize() calls sp_handoff() in every loaded library that exports it. */
+
+/* Finalize the default context if it was started automatically (see above)
+ * and return the path it wrote, or NULL if there was nothing to write or the
+ * write failed; an sp_init() context is left alone. Either way, the next use
+ * of the default context reads the environment again, so a later run can
+ * start it anew. The returned string stays valid until the next call. Has
+ * default symbol visibility even in a build with -fvisibility=hidden (as
+ * Python extension modules are), so a host can find it with dlsym(). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
+const char *sp_handoff(void);
+
 /* The profiler behind every function above. NULL until sp_init() has been
- * called at least once; non-NULL (though possibly inactive, e.g. after
+ * called at least once (or the default context started itself, see above); non-NULL (though possibly inactive, e.g. after
  * sp_finalize()) from then on, even across a later sp_finalize().
  *
  * Exists so wrapper code (e.g. scope_profiler.hpp's RAII class) can use the

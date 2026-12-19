@@ -2463,14 +2463,28 @@ class ProfileManager:
         # the transport below needs no special case: by the time anything is
         # written or gathered, a mixed-language run looks like a single-
         # language one.
+        # The libraries that started by themselves (native_regions) are
+        # handed off here, every finalize(), and merged the same way.
+        handed_off = config.collect_native()
+        if handed_off:
+            extra = [] if native_traces is None else native_traces
+            if isinstance(extra, (str, os.PathLike)):
+                extra = [extra]
+            native_traces = [*extra, *handed_off]
         if native_traces is not None and need_payload:
-            snapshot, native_metadata = cls._merge_native_snapshot(
-                snapshot,
-                native_traces,
-                config,
-            )
+            try:
+                snapshot, native_metadata = cls._merge_native_snapshot(
+                    snapshot,
+                    native_traces,
+                    config,
+                )
+            finally:
+                for path in handed_off:
+                    path.unlink(missing_ok=True)
             if native_metadata and not config.aggregation_mode:
                 event_metadata = {**event_metadata, **native_metadata}
+        for path in handed_off:
+            path.unlink(missing_ok=True)
 
         # 4. Reconstruct this rank's nesting, now that its region set is
         # complete (native traces included). Done here, once, rather than by
@@ -3249,6 +3263,7 @@ class ProfileManager:
             .union(cls._region_tag_filter or ())
         )
         cls.set_config(config=config)
+        config.start_native_collection()
         cls._requested_output = requested_output
         if auto_finalize:
             cls._register_auto_finalize()
@@ -3362,6 +3377,8 @@ class ProfileManager:
             previous.tracker.uninstall()
         if previous is not None:
             previous.stop_memory_profiling()
+            if previous is not config:
+                previous.stop_native_collection()
         cls._config = config  # Update the config
         cls._last_results = None
         cls._requested_output = None
@@ -3437,6 +3454,7 @@ class ProfileManager:
             cls._config.tracker.uninstall()
         if cls._config is not None:
             cls._config.stop_memory_profiling()
+            cls._config.stop_native_collection()
         cls._config = None
         cls._last_results = None
         cls._requested_output = None

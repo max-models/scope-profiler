@@ -17,6 +17,7 @@ tomllib = _tomllib
 from scope_profiler.concurrency import ConcurrencyTracker
 from scope_profiler.metadata import check_metadata_detail, collect_metadata
 from scope_profiler.mpi_launch import get_comm
+from scope_profiler.native_handoff import NativeCollector
 
 if TYPE_CHECKING:
     from mpi4py.MPI import Intercomm
@@ -300,6 +301,11 @@ class ProfilingOptions:
         opt-in tags is listed here, in ``region_tags``, or in the
         comma-separated ``SCOPE_PROFILER_ENABLE_TAGS`` environment variable.
         ``"*"`` enables every opt-in tag.
+    native_regions : bool or None
+        Collect the regions recorded by C and C++ code loaded into this
+        process with the native region API, without an ``sp_init()`` call,
+        ``native_traces=`` or ``scope-profiler import-native`` (default:
+        True). See :mod:`scope_profiler.native_handoff`.
     memray : MemrayOptions or None
         The ``use_memray``/``memory_profile_path``/``memray_*`` settings as
         one group.
@@ -338,6 +344,7 @@ class ProfilingOptions:
     hdf5_compression_level: int | None = None
     hdf5_chunk_size: int | None = None
     enable_tags: list[str] | tuple[str, ...] | None = None
+    native_regions: bool | None = None
 
     # Grouped spellings of the settings above; see :class:`MemrayOptions`,
     # :class:`GPUOptions` and :class:`HDF5Options`.
@@ -419,6 +426,7 @@ class SetupOptions(TypedDict, total=False):
     hdf5_compression_level: int
     hdf5_chunk_size: int
     enable_tags: list[str] | tuple[str, ...]
+    native_regions: bool
 
 
 def _unknown_setting_error(names) -> str:
@@ -683,6 +691,7 @@ class ProfilingConfig:
         hdf5_chunk_size: int | None = None,
         gpu_sync_on_exit: bool = False,
         enable_tags: list[str] | tuple[str, ...] | str | None = None,
+        native_regions: bool = True,
     ):
         """Initialize the profiling configuration.
 
@@ -786,6 +795,9 @@ class ProfilingConfig:
             Opt-in region tags (see
             :meth:`ProfileManager.register_opt_in_tag`) whose regions are
             recorded in this run; ``"*"`` enables all of them.
+        native_regions : bool
+            Collect the regions of C and C++ libraries loaded into this
+            process automatically; see :meth:`start_native_collection`.
 
         Notes
         -----
@@ -816,6 +828,8 @@ class ProfilingConfig:
         if isinstance(enable_tags, str):
             enable_tags = (enable_tags,)
         self._enable_tags = tuple(enable_tags) if enable_tags is not None else ()
+        self._native_regions = bool(native_regions)
+        self._native_collector = None
         self._use_line_profiler = use_line_profiler
         self._use_memray = use_memray
         self._memray_tracker = None
@@ -977,6 +991,44 @@ class ProfilingConfig:
         """Initialize LIKWID markers if LIKWID is enabled."""
         if self._pylikwid is not None:
             self._pylikwid.markerinit()
+
+    @property
+    def native_regions(self) -> bool:
+        """Whether native regions are collected automatically."""
+        return self._native_regions
+
+    def start_native_collection(self) -> None:
+        """Let native libraries start profiling by themselves for this run.
+
+        Sets ``SCOPE_PROFILER_NATIVE_PREFIX`` (and the rank and process id)
+        so the C/C++ default context of any loaded library starts on its
+        first region; :meth:`collect_native` hands their output over. A no-op
+        when ``native_regions`` is off or profiling is deactivated.
+        """
+        if (
+            not self._native_regions
+            or self._deactivate_profiling
+            or self._native_collector is not None
+        ):
+            return
+        self._native_collector = NativeCollector(self._rank)
+
+    def collect_native(self) -> list:
+        """The files the native libraries of this process wrote just now.
+
+        Hands off every library that started by itself (``sp_handoff()``);
+        they start again on their next region, so a later ``finalize()``
+        collects what they recorded since.
+        """
+        if self._native_collector is None:
+            return []
+        return self._native_collector.collect()
+
+    def stop_native_collection(self) -> None:
+        """Restore the environment and remove the collection directory."""
+        if self._native_collector is not None:
+            self._native_collector.close()
+            self._native_collector = None
 
     def stop_memory_profiling(self) -> None:
         """Finish Memray's process-wide allocation capture, if enabled."""

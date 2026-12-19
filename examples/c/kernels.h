@@ -15,7 +15,9 @@
 extern "C" {
 #endif
 
-/* Begin recording. Call once, before any kernel.
+/* Begin recording. Call once, before any kernel. Only a C program needs
+ * this pair: loaded into a profiled Python run (`run_mixed.py`), the library
+ * starts and stops recording by itself.
  *
  * prefix: output prefix; the trace lands in "<prefix>_rank<NNNNN>.spt"
  * rank:   MPI rank, so each process writes its own trace */
