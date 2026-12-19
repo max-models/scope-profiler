@@ -1082,6 +1082,15 @@ int MPI_Barrier(MPI_Comm);
 int MPI_Bcast(void *, int, MPI_Datatype, int, MPI_Comm);
 int MPI_Reduce(const void *, void *, int, MPI_Datatype, MPI_Op, int, MPI_Comm);
 int MPI_Allreduce(const void *, void *, int, MPI_Datatype, MPI_Op, MPI_Comm);
+#define MPI_INT 4
+#define MPI_LONG_LONG 8
+#define MPI_BYTE 1
+#define MPI_MIN 2
+int MPI_Comm_rank(MPI_Comm, int *);
+int MPI_Comm_size(MPI_Comm, int *);
+int MPI_Gather(const void *, int, MPI_Datatype, void *, int, MPI_Datatype, int, MPI_Comm);
+int MPI_Gatherv(const void *, int, MPI_Datatype, void *, const int *, const int *,
+                MPI_Datatype, int, MPI_Comm);
 #endif
 """,
     )
