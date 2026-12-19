@@ -84,6 +84,25 @@ recover, and reading the trace back raises `NestingError`. The timings
 themselves are still recorded and readable; it is the nesting, the flame
 chart and the exclusive times that cannot be derived.
 
+## Starting without sp_init
+
+With `SCOPE_PROFILER_NATIVE_PREFIX` set, the default context starts itself on
+its first use — the first `sp_region*()` call, or the first `SP_PROFILE_SCOPE`
+in C++ — and writes its file when the process exits. A program then needs only
+its regions:
+
+```bash
+SCOPE_PROFILER_NATIVE_PREFIX=profile ./program     # writes profile_rank00000.h5
+```
+
+The rank comes from `SCOPE_PROFILER_NATIVE_RANK`, else from the MPI launcher
+(`OMPI_COMM_WORLD_RANK`, `PMI_RANK`, `PMIX_RANK`, `MV2_COMM_WORLD_RANK`,
+`SLURM_PROCID`), else 0, so `mpirun -n 4` gives four files. An explicit
+`sp_init()` always wins. With `SCOPE_PROFILER_NATIVE_PID` also set, only the
+process with that id starts, so child processes that inherit the environment
+stay off. This is what a Python run sets for the libraries it loads; see
+[Python calling C](#python-calling-c).
+
 ## The API
 
 The default-context convenience functions:
@@ -629,28 +648,34 @@ cc -std=c99 -O2 -fPIC -shared kernels.c $(python -c \
 
 ```python
 import ctypes
-from scope_profiler import ProfileManager
+import scope_profiler as sp
 
 kernels = ctypes.CDLL("./libkernels.so")
 kernels.kernels_jacobi_solve.argtypes = [ctypes.c_int, ctypes.c_int]
 kernels.kernels_jacobi_solve.restype = ctypes.c_double  # see the trap below
 
-ProfileManager.setup(file_path="profiling_data.h5")
-kernels.kernels_start_profiling(b"trace", 0)
-
-for step in range(nsteps):
-    with ProfileManager.region("python:step"):
-        kernels.kernels_jacobi_solve(n, sweeps)  # records its own regions
-
-kernels.kernels_stop_profiling()  # writes the C output
-ProfileManager.finalize(native_traces=".")  # ...and folds it in
+with sp.session(file_path="profiling_data.h5"):
+    for step in range(nsteps):
+        with sp.region("python:step"):
+            kernels.kernels_jacobi_solve(n, sweeps)  # records its own regions
 ```
 
-**One file comes out**, `profiling_data.h5`, holding both languages — there is
-no merge step here, and none of this changes with the C side's
-[output format](#output-format): `native_traces=` reads whichever of the two
-it wrote. The C side's own file (`trace_rank00000.h5` or `.spt`) is an
-intermediate, left beside the result.
+**One file comes out**, `profiling_data.h5`, holding both languages. The C
+code holds only its regions: no `sp_init()`, no `sp_finalize()`, no
+`native_traces=` and no `scope-profiler import-native`. The same holds for
+`scope-profiler run app.py`, for a C++ extension module (pybind11, nanobind,
+Cython) built with the header-only backend, and for several libraries in one
+process, each with its own copy of the profiler.
+
+How it works: `setup()` sets `SCOPE_PROFILER_NATIVE_PREFIX` (see
+[Starting without sp_init](#starting-without-sp_init)) to a private temporary
+folder, so the default context of every library starts on its first region.
+`finalize()` finds the loaded libraries that export `sp_handoff()` —
+`/proc/self/maps` on Linux, the dyld image list on macOS — and calls it in
+each: the library writes its file, in whichever [output format](#output-format)
+it was built for, and Python folds it in and removes the folder. Every
+`finalize()` collects what was recorded since the last one.
+`native_regions=False` in `setup()` turns this off.
 
 Because both APIs read the same clock, the C regions nest inside the Python
 region that called them and `call_stack()` sees a single tree:
@@ -663,13 +688,20 @@ region that called them and `call_stack()` sees a single tree:
       c:residual                      0.040 ms   [c]
 ```
 
-Two rules:
+**Give the two sides distinct region names.** A name recorded by both raises,
+rather than silently double-counting a wrapper and the region inside it. A
+`python:` / `c:` prefix is the simplest convention.
 
-- **Call the C `sp_finalize()` first.** Its output file has to exist by the
-  time `finalize()` reads it.
-- **Give the two sides distinct region names.** A name recorded by both raises,
-  rather than silently double-counting a wrapper and the region inside it. A
-  `python:` / `c:` prefix is the simplest convention.
+A library that calls `sp_init()` itself keeps doing so: an explicit context is
+never replaced, and `sp_handoff()` leaves it alone. Write its output with
+`sp_finalize()` before `finalize()`, and pass the folder as `native_traces=`:
+
+```python
+kernels.kernels_start_profiling(b"trace", 0)  # sp_init("trace", 0)
+...
+kernels.kernels_stop_profiling()  # sp_finalize()
+sp.finalize(native_traces=".")
+```
 
 ### One ctypes trap
 

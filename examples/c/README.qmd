@@ -67,10 +67,11 @@ make run-mixed
 ```
 
 Builds the kernels and the profiler into one shared library and runs the Python
-driver, which loads it with `ctypes`. Both sides record;
-`finalize(native_traces=...)` folds the C output into the Python run's output,
-and one file comes out — with no merge step, and whichever format the C side
-was built to write (`make SP_HDF5=1 run-mixed` works the same way).
+driver, which loads it with `ctypes`. Both sides record, and the driver never
+starts or stops the C side: the profiling session lets the library start
+recording on its first region and collects it at the end. One file comes out —
+with no merge step, and whichever format the C side was built to write
+(`make SP_HDF5=1 run-mixed` works the same way).
 
 Because both APIs read the same clock, the call stack is a single tree across
 the language boundary:
@@ -86,13 +87,11 @@ the language boundary:
 It also writes `figures/gantt.png` and a speedscope trace, where the `c:` bars
 sit visibly inside the `python:` ones.
 
-## Two rules for mixing
+## The rule for mixing
 
-1. **Call `kernels_stop_profiling()` before the profiling session exits** — the
-   trace has to exist by the time Python reads it.
-2. **Give the two sides distinct region names.** A name recorded by both raises
-   rather than silently double-counting a wrapper and the region inside it.
-   Hence the `python:` / `c:` prefixes.
+**Give the two sides distinct region names.** A name recorded by both raises
+rather than silently double-counting a wrapper and the region inside it. Hence
+the `python:` / `c:` prefixes.
 
 ## One ctypes trap
 
@@ -108,9 +107,10 @@ makes it easy to miss. Declare `argtypes` and `restype` for everything.
 
 ## Under MPI
 
-Nothing changes structurally: pass the rank to `sp_init` (here via
-`kernels_start_profiling`) so each process writes its own trace, and each rank
-folds in the one matching itself.
+Nothing changes structurally. Driven from Python, the library takes each
+process's rank from the Python run, and each rank folds in its own regions. A C
+program passes the rank to `sp_init` (here via `kernels_start_profiling`) so
+each process writes its own trace:
 
 ```c
 int rank;

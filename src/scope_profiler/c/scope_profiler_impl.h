@@ -366,6 +366,21 @@ SP_IMPL_GLOBAL struct sigaction g_old_action;
 /* The profiler behind sp_init()/sp_region()/sp_begin()/sp_end()/sp_finalize(). */
 SP_IMPL_GLOBAL sp_profiler *g_default = NULL;
 
+/* The automatic start of the default context (see sp_handoff()).
+ * g_auto_checked: the environment was read since the last hand-off, so the
+ * fast path of default_profiler() is one load. g_auto_started: g_default is
+ * the automatic one. g_auto_prefix: the prefix it started with, compared at
+ * exit. */
+SP_IMPL_GLOBAL int g_auto_checked = 0;
+SP_IMPL_GLOBAL int g_auto_started = 0;
+SP_IMPL_GLOBAL int g_auto_exit_registered = 0;
+SP_IMPL_GLOBAL char *g_auto_prefix = NULL;
+SP_IMPL_GLOBAL char *g_handoff_path = NULL;
+SP_IMPL_GLOBAL pthread_mutex_t g_auto_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Holds sp_handoff()'s address once a context starts itself, so a header-
+ * only C++ build, where it is an inline function, still emits it for dlsym(). */
+SP_IMPL_GLOBAL const char *(*volatile g_handoff_entry)(void) = NULL;
+
 static void resolve_clock(void)
 {
     static const clockid_t candidates[] = {
@@ -2684,7 +2699,128 @@ SP_IMPL_API int sp_profiler_finalize(sp_profiler *profiler)
 /* Global convenience API: delegates to a hidden default sp_profiler.      */
 /* ---------------------------------------------------------------------- */
 
+/* The rank of an automatically started context: SCOPE_PROFILER_NATIVE_RANK,
+ * else the variable an MPI launcher sets, else 0. */
+static int auto_rank(void)
+{
+    static const char *const names[] = {
+        "SCOPE_PROFILER_NATIVE_RANK",
+        "OMPI_COMM_WORLD_RANK",
+        "PMI_RANK",
+        "PMIX_RANK",
+        "MV2_COMM_WORLD_RANK",
+        "SLURM_PROCID",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const char *value = getenv(names[i]);
+
+        if (value != NULL && *value != '\0') {
+            return atoi(value);
+        }
+    }
+    return 0;
+}
+
+static int start_default(const char *prefix, int rank);
+
+/* At exit: write what an automatic context recorded, unless the host that
+ * set the variable (the Python API) has unset it since - then its directory
+ * may be gone, and the hand-off it would have made was missed. */
+static void auto_exit(void)
+{
+    const char *now;
+
+    pthread_mutex_lock(&g_auto_lock);
+    if (g_auto_started && g_default != NULL && g_default->active) {
+        now = getenv("SCOPE_PROFILER_NATIVE_PREFIX");
+        if (now != NULL && g_auto_prefix != NULL && strcmp(now, g_auto_prefix) == 0) {
+            sp_profiler_finalize(g_default);
+        } else {
+            fprintf(stderr,
+                    "scope_profiler: the native regions started from "
+                    "SCOPE_PROFILER_NATIVE_PREFIX=%s were not collected "
+                    "(sp_handoff() was not called); nothing written\n",
+                    g_auto_prefix != NULL ? g_auto_prefix : "");
+        }
+    }
+    g_auto_started = 0;
+    pthread_mutex_unlock(&g_auto_lock);
+}
+
+/* Start the default context from the environment, once per hand-off. */
+static void auto_start(void)
+{
+    const char *prefix;
+    const char *pid;
+
+    pthread_mutex_lock(&g_auto_lock);
+    if (!SP_ACQUIRE(g_auto_checked)) {
+        prefix = getenv("SCOPE_PROFILER_NATIVE_PREFIX");
+        pid = getenv("SCOPE_PROFILER_NATIVE_PID");
+        if (prefix != NULL && *prefix != '\0'
+            && (g_default == NULL || !g_default->active)
+            && (pid == NULL || *pid == '\0' || atol(pid) == (long)getpid())) {
+            free(g_auto_prefix);
+            g_auto_prefix = strdup(prefix);
+            if (g_auto_prefix != NULL && start_default(prefix, auto_rank()) == 0) {
+                g_auto_started = 1;
+                g_handoff_entry = sp_handoff;
+                if (!g_auto_exit_registered && atexit(auto_exit) == 0) {
+                    g_auto_exit_registered = 1;
+                }
+            }
+        }
+        SP_RELEASE(g_auto_checked, 1);
+    }
+    pthread_mutex_unlock(&g_auto_lock);
+}
+
+/* The default context, started from the environment on first use. One load
+ * once the environment has been read. */
+static sp_profiler *default_profiler(void)
+{
+    if (!SP_ACQUIRE(g_auto_checked)) {
+        auto_start();
+    }
+    return g_default;
+}
+
+SP_IMPL_API const char *sp_handoff(void)
+{
+    const char *path = NULL;
+
+    pthread_mutex_lock(&g_auto_lock);
+    if (g_auto_started && g_default != NULL && g_default->active) {
+        const char *written = sp_profiler_output_path(g_default);
+        char *copy = written != NULL ? strdup(written) : NULL;
+
+        if (sp_profiler_finalize(g_default) == 0 && copy != NULL) {
+            free(g_handoff_path);
+            g_handoff_path = copy;
+            path = g_handoff_path;
+        } else {
+            free(copy);
+        }
+    }
+    g_auto_started = 0;
+    SP_RELEASE(g_auto_checked, 0);
+    pthread_mutex_unlock(&g_auto_lock);
+    return path;
+}
+
 SP_IMPL_API int sp_init(const char *prefix, int rank)
+{
+    pthread_mutex_lock(&g_auto_lock);
+    g_auto_started = 0;
+    /* An explicit context is never replaced by an automatic one. */
+    SP_RELEASE(g_auto_checked, 1);
+    pthread_mutex_unlock(&g_auto_lock);
+    return start_default(prefix, rank);
+}
+
+static int start_default(const char *prefix, int rank)
 {
     sp_destroy(g_default);
     g_default = sp_create(prefix, rank);
@@ -2706,12 +2842,12 @@ SP_IMPL_API int sp_init(const char *prefix, int rank)
 
 SP_IMPL_API int sp_region(const char *name)
 {
-    return sp_profiler_region(g_default, name);
+    return sp_profiler_region(default_profiler(), name);
 }
 
 SP_IMPL_API int sp_region_at(const char *name, const char *source_file, int source_line)
 {
-    return sp_profiler_region_at(g_default, name, source_file, source_line);
+    return sp_profiler_region_at(default_profiler(), name, source_file, source_line);
 }
 
 SP_IMPL_API int sp_region_tagged(
@@ -2720,7 +2856,7 @@ SP_IMPL_API int sp_region_tagged(
     const char *source_file,
     int source_line)
 {
-    return sp_profiler_region_tagged(g_default, name, tag, source_file, source_line);
+    return sp_profiler_region_tagged(default_profiler(), name, tag, source_file, source_line);
 }
 
 SP_IMPL_API int sp_enable_tag(const char *tag)
@@ -2815,7 +2951,7 @@ SP_IMPL_API int sp_stop_sampling(void)
 
 SP_IMPL_API sp_profiler *sp_default_profiler(void)
 {
-    return g_default;
+    return default_profiler();
 }
 
 #undef SP_IMPL_API
