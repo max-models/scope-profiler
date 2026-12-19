@@ -306,6 +306,7 @@ main()
 
 
 STANDALONE = r"""
+#define _POSIX_C_SOURCE 200809L /* unsetenv() under -std=c99 */
 #include "scope_profiler.h"
 #include <stdlib.h>
 
