@@ -3,8 +3,8 @@ name: Testing
 on:
   push:
     branches: [main, devel]
+  # any base: a stacked pull request targets the branch below it
   pull_request:
-    branches: [main, devel]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
