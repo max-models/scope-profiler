@@ -123,6 +123,13 @@
   `aggregation_mode` it comes from the running aggregates at a constant cost per read;
   otherwise it is rebuilt from the buffered calls, and is None where they do not nest.
 
+### Fixed
+
+- The `profiling/fetch_data.sh` that `scope-profiler site init` writes no longer fails without
+  network and no longer deletes the runs fetched before: it warns and keeps them, so the docs
+  still build. The `profiling` Makefile target is now phony; next to the folder `profiling/`,
+  `make profiling` said "up to date" and did nothing.
+
 ## 0.9.0 - 2026-12-01
 ### Added
 

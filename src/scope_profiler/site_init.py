@@ -44,11 +44,19 @@ cases:
 _FETCH = """\
 #!/usr/bin/env bash
 # Fetch {code}'s runs from the results repository into profiling/data (only {code}'s folder).
+# When that fails (no network), it warns and keeps the runs fetched before, if any: the docs
+# build without them.
 set -euo pipefail
 cd "$(dirname "$0")"
-rm -rf data
-git clone -q --depth 1 --filter=blob:none --sparse {results_url} data
-git -C data sparse-checkout set {code}
+new=$(mktemp -d data.XXXXXX)
+trap 'rm -rf "$new"' EXIT
+if git clone -q --depth 1 --filter=blob:none --sparse {results_url} "$new" &&
+    git -C "$new" sparse-checkout set {code}; then
+    rm -rf data
+    mv "$new" data
+else
+    echo "warning: the profiling runs could not be fetched; the docs show those of the last fetch" >&2
+fi
 """
 
 _SCRIPT = '''\
@@ -105,7 +113,9 @@ path = "{code}/{{label}}"
 public = true
 """
 
+# Phony: the folder profiling/ would otherwise make the target "up to date".
 _MAKE_TARGET = """
+.PHONY: {section}
 {section}:  ## fetch the profiling runs and write the {title} section of the docs
 \tbash profiling/fetch_data.sh
 \t$(or $(PYTHON),python) -m scope_profiler site profiling/profiling.yaml -o {docs} --section {section}
