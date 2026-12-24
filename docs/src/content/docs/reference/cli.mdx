@@ -6,7 +6,7 @@ import { Code } from '@astrojs/starlight/components';
 import inspectSummary from '../../../generated/inspect-summary.txt?raw';
 import checkOutput from '../../../generated/check-output.txt?raw';
 
-> **Install for this page:** `pip install "scope-profiler[pproc]"` enables the
+> **Install for this page:** `uv pip install "scope-profiler[pproc]"` enables the
 > profiling, inspection, report, export, plot, and plotted-TUI examples. A
 > text-only TUI can instead use `scope-profiler[tui]`; line profiling needs
 > `scope-profiler[line-profiler]`.
@@ -54,7 +54,7 @@ Matplotlib version as PNG. Saved plots go to
 directory.
 
 For the Flame plot, press `v` to export the selected data to `.prof` format
-and open it in Snakeviz (`pip install snakeviz`).
+and open it in Snakeviz (`uv pip install snakeviz`).
 
 When a plot is selected, its settings panel shows the regions matched by the
 include/exclude filters as you type. It also supports rank ranges, colormap,
@@ -67,7 +67,7 @@ Available TUI plot types include Gantt, flame chart, flame graph, durations, tim
 histogram, imbalance, and any LIKWID metrics recorded in the file. Only the
 durations plot is rendered with Plotext inside the TUI; the other plots can be
 shown with Matplotlib, opened with Plotly, or saved as files. Install the
-optional TUI/plotting dependencies with `pip install "scope-profiler[pproc]"`.
+optional TUI/plotting dependencies with `uv pip install "scope-profiler[pproc]"`.
 
 ## `scope-profiler run`
 
@@ -748,7 +748,7 @@ identifies the run (time, platform, chip, versions, threads, ranks, nodes), neve
 or environment, unless the case sets `metadata: all`.
 
 Reading the manifest needs PyYAML and the charts need `scope-profiler[pproc]`;
-`pip install "scope-profiler[site]"` installs just the former and
+`uv pip install "scope-profiler[site]"` installs just the former and
 `--no-charts` writes pages without charts.
 
 ## `scope-profiler diff`

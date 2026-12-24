@@ -483,7 +483,7 @@ def export_flamegraph_svg(
     ``pstats`` instead, so the result is a self-contained SVG with no
     JavaScript, which is what a static site or an emailed report wants.
 
-    Requires ``flameprof`` (``pip install "scope-profiler[pproc]"``).
+    Requires ``flameprof`` (``uv pip install "scope-profiler[pproc]"``).
 
     Parameters
     ----------
@@ -511,7 +511,7 @@ def export_flamegraph_svg(
     except ImportError as error:  # pragma: no cover - depends on the install
         raise ImportError(
             "export_flamegraph_svg needs flameprof: "
-            'pip install "scope-profiler[pproc]"',
+            'uv pip install "scope-profiler[pproc]"',
         ) from error
 
     prepared, multiple_files = _prepare_calls(profiling_data, ranks, include, exclude)

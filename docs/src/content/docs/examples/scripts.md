@@ -4,8 +4,8 @@ sidebar:
   order: 100
 ---
 
-> **Install for this page:** `pip install scope-profiler` runs the core
-> examples. `pip install "scope-profiler[extras]"` adds every broadly
+> **Install for this page:** `uv pip install scope-profiler` runs the core
+> examples. `uv pip install "scope-profiler[extras]"` adds every broadly
 > installable example dependency; LIKWID remains separate and needs a system
 > LIKWID installation plus `scope-profiler[likwid]`.
 

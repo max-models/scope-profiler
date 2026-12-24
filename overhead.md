@@ -1,6 +1,6 @@
 # Profiling overhead
 
-> **Install for this page:** `pip install "scope-profiler[pproc]"`; the
+> **Install for this page:** `uv pip install "scope-profiler[pproc]"`; the
 > benchmark uses maxplotlib to save its result as a figure.
 
 scope-profiler is designed for production HPC workloads where
@@ -78,6 +78,11 @@ regression — an allocation or a lock on the hot path, a per-event Python
 loop in the writer, a quadratic index rebuild — does not. Each
 measurement takes the minimum over several repeats, which is the robust
 estimator for a cost: noise can only ever add time.
+
+The write and read budgets are in CPU time, so waiting for a busy disk
+does not count. The write is also compared with a plain h5py write of the
+same arrays in the same run; that bound is tight enough to catch a writer
+that became twice as slow.
 
 The **scaling** assertions matter more than the absolute ones, and are
 the reason the suite catches things a benchmark would not. An absolute

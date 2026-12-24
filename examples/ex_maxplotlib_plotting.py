@@ -1,6 +1,6 @@
 """
-Plotting with maxplotlib - Export to matplotlib or plotly
-==========================================================
+Plotting with maxplotlib
+========================
 
 This example demonstrates how to use the refactored plotting functions
 with maxplotlib, which allows exporting to both matplotlib and plotly backends.

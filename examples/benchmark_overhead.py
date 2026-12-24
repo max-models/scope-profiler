@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Benchmark overhead of each scope-profiler region type
-=====================================================
+Overhead per region type
+========================
 
 Measures the per-call overhead introduced by each profiling mode
 relative to a bare function call, and produces a bar chart.

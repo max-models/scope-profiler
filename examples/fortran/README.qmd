@@ -16,7 +16,7 @@ what is instrumented in there. The same file is then used by:
 | | needs |
 | --- | --- |
 | `standalone` | a Fortran compiler |
-| `mixed` | a Fortran compiler, plus `meson` and `ninja` (`pip install "scope-profiler[fortran]"`) |
+| `mixed` | a Fortran compiler, plus `meson` and `ninja` (`uv pip install "scope-profiler[fortran]"`) |
 
 ## Standalone Fortran
 

@@ -779,3 +779,137 @@ def test_collection_only_happens_once(monkeypatch, tmp_path):
         assert pylikwid.markergetregion.call_count == 1
     finally:
         ProfileManager._reset()
+
+
+class _FakePylikwid:
+    """The calls ``collect_marker_results`` makes, for one region on two CPUs."""
+
+    def __init__(self, regions=("solve",), metrics=1):
+        self.regions = regions
+        self.metrics = metrics
+        self.sets = []
+        self.finalized = False
+
+    def init(self, cpus):
+        self.cpus = cpus
+        return 0
+
+    def addeventset(self, event_set):
+        if event_set == "BROKEN":
+            return -1
+        self.sets.append(event_set)
+        return len(self.sets) - 1
+
+    def getnameofgroup(self, gid):
+        return "" if gid else "CLOCK"
+
+    def markerreadfile(self, path):
+        self.path = path
+
+    def markernumregions(self):
+        return len(self.regions)
+
+    def markerregiongroup(self, r):
+        return r
+
+    def markerregionthreads(self, r):
+        return 0 if self.regions[r] == "empty" else 2
+
+    def markerregionevents(self, r):
+        return 2
+
+    def getnumberofmetrics(self, gid):
+        if self.metrics is None:
+            raise RuntimeError("no metrics")
+        return self.metrics
+
+    def markerregiontime(self, r, t):
+        return 0.5 + t
+
+    def markerregioncount(self, r, t):
+        return 3 + t
+
+    def markerregionresult(self, r, e, t):
+        return 10 * e + t
+
+    def markerregionmetric(self, r, m, t):
+        return 100.0 + t
+
+    def markerregiontag(self, r):
+        return self.regions[r]
+
+    def markerregioncpulist(self, r):
+        return self.cpus
+
+    def getnameofevent(self, gid, e):
+        return f"EVENT_{e}"
+
+    def getnameofcounter(self, gid, e):
+        return f"PMC{e}"
+
+    def getnameofmetric(self, gid, m):
+        return "CPI"
+
+    def finalize(self):
+        self.finalized = True
+        raise RuntimeError("LIKWID also fails at the end")
+
+
+@pytest.fixture
+def marker_file(tmp_path, monkeypatch):
+    path = tmp_path / "markers.txt"
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LIKWID_FILEPATH", str(path))
+    monkeypatch.setenv("LIKWID_THREADS", "0, x,4,")
+    monkeypatch.setenv("LIKWID_EVENTS", "CLOCK| |BROKEN|MEM")
+    return path
+
+
+def test_collect_marker_results_reads_the_full_api(marker_file):
+    fake = _FakePylikwid(regions=("solve", "empty"))
+    (result,) = collect_marker_results(fake)
+
+    assert fake.path == str(marker_file)
+    assert fake.finalized
+    assert fake.sets == ["CLOCK", "MEM"]
+    assert (result.tag, result.group_name, result.cpus) == ("solve", "CLOCK", [0, 4])
+    assert result.times.tolist() == [0.5, 1.5]
+    assert result.call_counts.tolist() == [3, 4]
+    assert result.event_names == ["EVENT_0", "EVENT_1"]
+    assert result.counter_names == ["PMC0", "PMC1"]
+    assert result.events.tolist() == [[0.0, 1.0], [10.0, 11.0]]
+    assert result.metric_names == ["CPI"]
+    assert result.metrics.tolist() == [[100.0, 101.0]]
+
+
+def test_collect_marker_results_without_metrics_or_cpus(marker_file, monkeypatch):
+    (result,) = collect_marker_results(_FakePylikwid(metrics=None))
+    assert result.metrics.shape == (0, 2)
+    # A region that asks for a call this LIKWID lacks loses only the counters.
+    broken = _FakePylikwid()
+    broken.markerregiontag = None
+    assert collect_marker_results(broken) == []
+    monkeypatch.setenv("LIKWID_THREADS", "")
+    assert collect_marker_results(_FakePylikwid()) == []
+
+
+def test_isolated_collector_writes_its_results(
+    marker_file, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(profile_config_module, "_import_pylikwid", _FakePylikwid)
+    output = tmp_path / "results.json"
+
+    assert likwid_data_module._subprocess_main([str(output)]) == 0
+    (payload,) = json.loads(output.read_text(encoding="utf-8"))
+    assert _result_from_json(payload).events.tolist() == [[0.0, 1.0], [10.0, 11.0]]
+    assert likwid_data_module._subprocess_main([]) == 2
+    assert "usage:" in capsys.readouterr().err
+
+
+def test_result_as_dict_names_every_field():
+    result = _make_result()
+    data = result.as_dict()
+    assert data["tag"] == "solve"
+    assert data["cpus"] == [0, 1]
+    assert data["event_labels"] == result.event_names
+    assert data["metrics"] is result.metrics

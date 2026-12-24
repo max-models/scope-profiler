@@ -38,7 +38,7 @@ change them there, and update the version in `docs/package.json` and
 ## Requirements
 
 - Node 22 or newer.
-- The package installed with the `docs` extra: `pip install -e ".[docs]"`.
+- The package installed with the `docs` extra: `uv pip install -e ".[docs]"`.
 - An MPI implementation (`mpiexec`) for the MPI examples of the generated output.
 
 ## Commands

@@ -8,6 +8,11 @@
   next `setup()` or `session()`, instead of recording at full cost into buffers that were never
   written. `run.results` and `last_results()` are kept. `setup()`/`finalize()` used directly
   still keep recording after `finalize()`.
+- The docs, docstrings and error messages install with uv (`uv add`, `uv pip install`,
+  `uv sync --extra dev` in a clone), and `make docs-install` works in an environment without pip.
+- The budgets for writing and reading a profile are in CPU time, so a slow disk no longer fails
+  them, and a new test compares the writer with plain h5py and fails when it is twice as slow.
+- The titles of the scripts in `examples/` have at most four words; the detail is in the description.
 
 ### Added
 
@@ -129,6 +134,9 @@
   network and no longer deletes the runs fetched before: it warns and keeps them, so the docs
   still build. The `profiling` Makefile target is now phony; next to the folder `profiling/`,
   `make profiling` said "up to date" and did nothing.
+- The TUI's LIKWID view shows one column per CPU; it had exchanged the counters and the CPUs.
+- Line samples resolved with `llvm-symbolizer` name the source line; they had its column.
+- The speedup, weak-scaling and efficiency plots accept `ranks` as a single number, as documented.
 
 ## 0.9.0 - 2026-12-01
 ### Added

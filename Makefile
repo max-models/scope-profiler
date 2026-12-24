@@ -42,7 +42,7 @@ check-version:  ## verify every file agrees on the version
 	@python3 tools/set_version.py --check
 
 docs-install:  ## Python docs extra and the npm packages
-	$(PYTHON) -m pip install -e ".[docs]"
+	uv pip install --python $(PYTHON) -e ".[docs]"
 	cd docs && npm ci
 
 docs-notebooks:  ## execute the changed notebooks and convert all of them (FORCE=1 reruns all)

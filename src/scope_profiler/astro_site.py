@@ -635,7 +635,7 @@ def _discover_executions(spec: dict, where: str, root: Path) -> tuple[Execution,
                 )
             except ImportError as exc:
                 raise SiteError(
-                    "reading a manifest needs PyYAML: pip install 'scope-profiler[site]'",
+                    "reading a manifest needs PyYAML: uv pip install 'scope-profiler[site]'",
                 ) from exc
             except yaml.YAMLError as exc:
                 raise SiteError(f"{meta_path} is not valid YAML: {exc}") from exc
@@ -733,7 +733,7 @@ def load_manifest(path: str | Path) -> Manifest:
         import yaml
     except ImportError as exc:
         raise SiteError(
-            "reading a manifest needs PyYAML: pip install 'scope-profiler[site]'",
+            "reading a manifest needs PyYAML: uv pip install 'scope-profiler[site]'",
         ) from exc
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1322,7 +1322,7 @@ def _chart_data(
         )
     except ImportError as exc:
         raise SiteError(
-            "charts need scope-profiler[pproc] (pip install 'scope-profiler[pproc]'), "
+            "charts need scope-profiler[pproc] (uv pip install 'scope-profiler[pproc]'), "
             f"or pass --no-charts: {exc}",
         ) from exc
     # Where the time went comes first, then how it scales, what changed and the rank views.

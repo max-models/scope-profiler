@@ -1,4 +1,6 @@
-"""Profile mpi4py communication operations and their message metadata.
+"""MPI communication.
+
+Profile mpi4py communication operations and their message metadata.
 
 Run with at least two ranks::
 

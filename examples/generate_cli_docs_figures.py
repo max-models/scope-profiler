@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Generate the figures shown on the "Plotting with the CLI" docs page
-====================================================================
+CLI docs figures
+================
+
+Generate the figures shown on the "Plotting with the CLI" docs page.
 
 Runs a small mock solver (setup + a timestep loop with nested regions) at
 1, 2 and 4 MPI ranks, then post-processes the resulting HDF5 files with

@@ -1,8 +1,8 @@
 # Configuration
 
-> **Install for this page:** `pip install scope-profiler`. The
+> **Install for this page:** `uv pip install scope-profiler`. The
 > compression section additionally needs
-> `pip install "scope-profiler[compression]"`.
+> `uv pip install "scope-profiler[compression]"`.
 
 All profiling behaviour is controlled through `ProfileManager.setup()`.
 This must be called **once** before any regions are created. Calls made
@@ -276,7 +276,7 @@ particularly effective for nearby `int64` timestamps. Zstandard is
 available through the optional filter plugin:
 
 ```bash
-pip install "scope-profiler[compression]"
+uv pip install "scope-profiler[compression]"
 ```
 
 ```python

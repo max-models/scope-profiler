@@ -1,4 +1,6 @@
-"""Enable automatic mpi4py instrumentation through ProfilingOptions.
+"""Automatic MPI instrumentation.
+
+Enable automatic mpi4py instrumentation through ProfilingOptions.
 
 Run with at least two ranks:
 

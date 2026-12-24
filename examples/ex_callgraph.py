@@ -1,4 +1,6 @@
-"""Record and plot a call graph using explicit call and parent ids.
+"""Call graph.
+
+Record and plot a call graph using explicit call and parent ids.
 
 Run::
 

@@ -1,6 +1,8 @@
 """
-Lazy setup: decorate before starting a session
-============================================
+Lazy setup
+==========
+
+Decorate before starting a session.
 
 In real applications the profiling configuration is often not known at
 import time — it may come from CLI arguments, environment variables, or a

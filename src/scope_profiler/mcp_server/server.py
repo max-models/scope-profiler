@@ -14,7 +14,7 @@ or::
 
     python -m scope_profiler.mcp_server
 
-Requires the optional ``mcp`` extra: ``pip install "scope-profiler[mcp]"``.
+Requires the optional ``mcp`` extra: ``uv pip install "scope-profiler[mcp]"``.
 """
 
 from __future__ import annotations
@@ -330,7 +330,7 @@ def create_server() -> FastMCP:
         reasoning. Use this only when a human will actually look at the
         resulting image (e.g. attaching it to a PR description or a chat
         message). Requires the `plot` extra
-        (``pip install "scope-profiler[pproc]"``).
+        (``uv pip install "scope-profiler[pproc]"``).
 
         Args:
             file_paths: One path, or a list of paths, to profiling files.

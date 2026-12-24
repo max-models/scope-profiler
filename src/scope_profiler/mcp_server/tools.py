@@ -471,7 +471,7 @@ def plot_profile(
         from scope_profiler import plotting_scripts
     except ImportError as exc:
         raise ToolError(
-            "Plotting requires the 'pproc' extra: pip install 'scope-profiler[pproc]'",
+            "Plotting requires the 'pproc' extra: uv pip install 'scope-profiler[pproc]'",
         ) from exc
 
     plot_func = getattr(plotting_scripts, _PLOT_FUNCS[plot_type])
@@ -502,7 +502,7 @@ def plot_profile(
         )
     except ImportError as exc:
         raise ToolError(
-            "Plotting requires the 'pproc' extra: pip install 'scope-profiler[pproc]'",
+            "Plotting requires the 'pproc' extra: uv pip install 'scope-profiler[pproc]'",
         ) from exc
     except ValueError as exc:
         # Bad input the plot itself detected: an x_field a file did not

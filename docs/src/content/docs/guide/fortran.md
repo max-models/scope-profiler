@@ -2,9 +2,9 @@
 title: Fortran
 ---
 
-> **Install for this page:** `pip install scope-profiler` supplies the Fortran
+> **Install for this page:** `uv pip install scope-profiler` supplies the Fortran
 > source and requires a Fortran 2008 compiler. For the Python/F2PY example, use
-> `pip install "scope-profiler[fortran]"` to add Meson and Ninja.
+> `uv pip install "scope-profiler[fortran]"` to add Meson and Ninja.
 
 scope-profiler ships a Fortran module with the same region model as the Python
 API. A Fortran program marks regions, writes a small trace file per rank, and
@@ -27,12 +27,12 @@ needs no Python interpreter. Python is used to locate the module and to
 convert and inspect the recorded trace afterwards.
 
 ```bash
-python -m pip install scope-profiler
+uv pip install scope-profiler
 sp_source="$(python -c 'from scope_profiler.native_trace import fortran_source_path; print(fortran_source_path())')"
 mkdir -p build traces
 ```
 
-When working from a checkout, use `python -m pip install -e .` instead to
+When working from a checkout, use `uv pip install -e .` instead to
 ensure the compiler picks up the local API. You can also copy
 `src/scope_profiler/fortran/scope_profiler.f90` into your own project.
 
@@ -528,7 +528,7 @@ end module kernels
 Build it from the directory containing `kernels.f90`:
 
 ```bash
-python -m pip install "scope-profiler[fortran]"
+uv pip install "scope-profiler[fortran]"
 sp_source="$(python -c 'from scope_profiler.native_trace import fortran_source_path; print(fortran_source_path())')"
 python -m numpy.f2py -c "$sp_source" kernels.f90 -m kernels --backend meson \
   only: start_profiling stop_profiling solve :
