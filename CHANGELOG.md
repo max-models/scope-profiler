@@ -126,6 +126,12 @@
   `aggregation_mode` it comes from the running aggregates at a constant cost per read;
   otherwise it is rebuilt from the buffered calls, and is None where they do not nest.
 
+### Fixed
+
+- The TUI's LIKWID view shows one column per CPU; it had exchanged the counters and the CPUs.
+- Line samples resolved with `llvm-symbolizer` name the source line; they had its column.
+- The speedup, weak-scaling and efficiency plots accept `ranks` as a single number, as documented.
+
 ## 0.9.0 - 2026-12-01
 ### Added
 
