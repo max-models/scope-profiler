@@ -130,6 +130,10 @@
 
 ### Fixed
 
+- The `profiling/fetch_data.sh` that `scope-profiler site init` writes no longer fails without
+  network and no longer deletes the runs fetched before: it warns and keeps them, so the docs
+  still build. The `profiling` Makefile target is now phony; next to the folder `profiling/`,
+  `make profiling` said "up to date" and did nothing.
 - The TUI's LIKWID view shows one column per CPU; it had exchanged the counters and the CPUs.
 - Line samples resolved with `llvm-symbolizer` name the source line; they had its column.
 - The speedup, weak-scaling and efficiency plots accept `ranks` as a single number, as documented.

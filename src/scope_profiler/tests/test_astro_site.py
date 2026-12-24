@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -22,6 +25,11 @@ from scope_profiler.tests.test_post_processing import _write_sample_h5
 
 CONTENT = "src/content/docs/catalogue"
 PUBLIC = "public/catalogue"
+
+needs_git_and_bash = pytest.mark.skipif(
+    shutil.which("git") is None or shutil.which("bash") is None,
+    reason="needs git and bash",
+)
 
 
 def _write_profiles(directory, ranks=(1, 2, 4), **metadata):
@@ -1702,6 +1710,107 @@ def test_site_init_scaffolds_a_profiling_section(tmp_path, capsys):
     assert (profiling / "profiling.yaml").read_text() == "mine\n"
     assert "kept" in capsys.readouterr().out
     assert (repo / "Makefile").read_text().count("\nprofiling:") == 1
+
+
+def _results_repository(path):
+    """A local results repository with a run of ``mycode`` and one of another code."""
+    for code in ("mycode", "other"):
+        (path / code).mkdir(parents=True)
+        (path / code / "run.txt").write_text(code)
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.org"]
+    for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-qm", "runs"]):
+        subprocess.run(["git", "-C", str(path), *args], check=True)
+    return path.as_uri()
+
+
+def _fetch(repo, **env):
+    """Run the scaffolded ``fetch_data.sh``."""
+    return subprocess.run(
+        ["bash", str(repo / "profiling" / "fetch_data.sh")],
+        check=False,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+@needs_git_and_bash
+@pytest.mark.parametrize("earlier", [True, False])
+def test_site_init_fetch_without_network_keeps_the_runs(tmp_path, earlier):
+    from scope_profiler.site_init import init_section
+
+    repo = tmp_path / "mycode"
+    init_section(repo)
+    data = repo / "profiling" / "data"
+    if earlier:
+        data.mkdir()
+        (data / "old.txt").write_text("old")
+    before = sorted(p.name for p in (repo / "profiling").iterdir())
+
+    # Port 9 refuses the connection, so nothing leaves the machine.
+    result = _fetch(repo, https_proxy="http://127.0.0.1:9", no_proxy="", NO_PROXY="")
+
+    assert result.returncode == 0, result.stderr
+    assert "warning: the profiling runs could not be fetched" in result.stderr
+    assert sorted(p.name for p in (repo / "profiling").iterdir()) == before
+    if earlier:
+        assert (data / "old.txt").read_text() == "old"
+    else:
+        # The section is still written, with a page that says there are no runs.
+        catalogue = load_manifest(repo / "profiling" / "profiling.yaml")
+        build_site(catalogue, repo / "docs", section="profiling")
+        pages = (repo / "docs/src/content/docs/profiling").rglob("*.mdx")
+        assert any("No runs yet" in page.read_text() for page in pages)
+
+
+@needs_git_and_bash
+def test_site_init_fetch_replaces_the_runs_only_when_complete(tmp_path):
+    from scope_profiler.site_init import init_section
+
+    repo = tmp_path / "mycode"
+    init_section(repo, results_url=_results_repository(tmp_path / "results"))
+    data = repo / "profiling" / "data"
+    data.mkdir()
+    (data / "old.txt").write_text("old")
+
+    # A git whose clone works and whose sparse checkout fails.
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text(
+        '#!/usr/bin/env bash\ncase " $* " in *" sparse-checkout "*) exit 1;; esac\n'
+        f'exec "{shutil.which("git")}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    result = _fetch(repo, PATH=f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    assert "warning:" in result.stderr
+    assert [p.name for p in data.iterdir()] == ["old.txt"]
+
+    result = _fetch(repo)
+    assert result.returncode == 0, result.stderr
+    assert "warning: the profiling" not in result.stderr
+    assert (data / "mycode" / "run.txt").read_text() == "mycode"
+    assert not (data / "other").exists()
+    assert not (data / "old.txt").exists()
+    assert not list((repo / "profiling").glob("data.*"))
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+def test_site_init_make_target_runs_next_to_its_folder(tmp_path):
+    from scope_profiler.site_init import init_section
+
+    makefile = tmp_path / "Makefile"
+    makefile.write_text(".PHONY: help\nhelp:\n\techo help\n")
+    init_section(tmp_path, code="mycode")
+    assert makefile.read_text().startswith(".PHONY: help\nhelp:\n")
+
+    def dry_run(*target):
+        command = ["make", "-n", "-C", str(tmp_path), *target]
+        return subprocess.run(command, capture_output=True, text=True, check=True)
+
+    assert "bash profiling/fetch_data.sh" in dry_run("profiling").stdout
+    assert "echo help" in dry_run().stdout
 
 
 def test_site_init_without_docs_or_makefile_prints_them(tmp_path, capsys):

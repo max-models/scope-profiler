@@ -577,7 +577,8 @@ scope-profiler site init path/to/mycode --code mycode --case heat_strong
 
 It writes `profiling/profiling.yaml` (the manifest, with one case whose executions are the case
 folders `scope-profiler jobs` uploads), `profiling/fetch_data.sh` (a shallow, sparse clone of the
-code's folder of the results repository), an example case (`profiling/<case>.py` and its jobs case
+code's folder of the results repository; without network it warns and keeps the runs fetched
+before), an example case (`profiling/<case>.py` and its jobs case
 file `profiling/<case>.toml`, whose `[store]` uploads to `<code>/{label}`), the generated
 directories in `docs/.gitignore`, and a `profiling` target in the `Makefile`. It never overwrites
 a file, and prints what it cannot edit safely: the sidebar and nav entry of `astro.config.mjs`,
