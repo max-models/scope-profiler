@@ -6,7 +6,7 @@ transport (stdio/SSE) or talking to an external LLM/Claude Code - FastMCP's
 ``list_tools()``/``call_tool()`` run the same code path in-process.
 
 Skipped entirely if the optional ``mcp`` extra is not installed, since it is
-not a dependency of the base package (``pip install scope-profiler`` alone
+not a dependency of the base package (``uv pip install scope-profiler`` alone
 must not require it).
 """
 

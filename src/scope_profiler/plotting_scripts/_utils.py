@@ -49,7 +49,7 @@ def _write_parquet(
     except ImportError as exc:
         raise ImportError(
             "Parquet export requires pandas and a Parquet engine: "
-            "pip install 'scope-profiler[pproc]' pyarrow",
+            "uv pip install 'scope-profiler[pproc]' pyarrow",
         ) from exc
     output_path = Path(filepath)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +58,7 @@ def _write_parquet(
         frame.to_parquet(output_path, index=False)
     except ImportError as exc:
         raise ImportError(
-            "Parquet export requires a Parquet engine: pip install pyarrow",
+            "Parquet export requires a Parquet engine: uv pip install pyarrow",
         ) from exc
 
 
@@ -379,7 +379,7 @@ def _render(
                 except Exception as exc:
                     raise RuntimeError(
                         "Plotly image export failed. For PNG/PDF/SVG export, "
-                        "install kaleido (e.g. `pip install -U kaleido`), or "
+                        "install kaleido (e.g. `uv pip install -U kaleido`), or "
                         "export to an .html filepath instead.",
                     ) from exc
         if show:

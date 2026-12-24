@@ -1009,7 +1009,7 @@ def _build_textual_app_class():
     except ImportError as exc:
         raise RuntimeError(
             "The interactive TUI requires Textual. Install it with "
-            "`pip install scope-profiler[tui]` or `pip install textual`.",
+            "`uv pip install 'scope-profiler[tui]'` or `uv pip install textual`.",
         ) from exc
 
     class H5BrowserApp(App):
@@ -1528,7 +1528,7 @@ def _build_textual_app_class():
                 self.set_timer(1.0, lambda: webbrowser.open(url))
             except FileNotFoundError:
                 self.notify(
-                    "Snakeviz is not installed. Install it with `pip install snakeviz`.",
+                    "Snakeviz is not installed. Install it with `uv pip install snakeviz`.",
                     severity="error",
                     timeout=8,
                 )

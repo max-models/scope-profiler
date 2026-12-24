@@ -6,9 +6,9 @@ agents that use scope-profiler to optimize other code.
 ## Development
 
 ```bash
-pip install -e '.[dev]'     # add ,mcp for the MCP server
-pre-commit install          # ruff format, ruff check, ssort, nbstripout, ...
-pytest                      # the suite; CI enforces the coverage floor in pyproject.toml
+uv sync --extra dev          # add --extra mcp for the MCP server
+uv run pre-commit install    # ruff format, ruff check, ssort, nbstripout, ...
+uv run pytest                # the suite; CI enforces the coverage floor in pyproject.toml
 ```
 
 - Changes go into `devel` through pull requests; add an entry to `CHANGELOG.md` under
@@ -59,7 +59,7 @@ a small worked example of the loop described in `examples/agent_workflow/README.
 
 ## Through the MCP server
 
-With `pip install "scope-profiler[mcp]"` and the server registered
+With `uv pip install "scope-profiler[mcp]"` and the server registered
 (`claude mcp add scope-profiler -- scope-profiler-mcp`, see the
 [MCP guide](https://max-models.github.io/scope-profiler/guide/mcp/)), the same loop runs as
 tool calls: `run_benchmark` and `compare_benchmarks` for steps 1, 3 and 4, `run_profile`,

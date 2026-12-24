@@ -10,8 +10,8 @@ This is a thin adapter over the same API the rest of scope-profiler uses --
 Nothing about timing, aggregation, or comparing runs is reimplemented here.
 
 Importing this module requires IPython. It is not a dependency of the base
-package (``pip install scope-profiler`` alone does not pull it in) - install
-it with the ``notebook`` extra: ``pip install "scope-profiler[notebook]"``.
+package (``uv pip install scope-profiler`` alone does not pull it in) - install
+it with the ``notebook`` extra: ``uv pip install "scope-profiler[notebook]"``.
 
 Eleven magics are registered:
 

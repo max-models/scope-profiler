@@ -7,7 +7,8 @@ Profile Python code regions—and optionally C, Fortran, MPI, NVTX, and
 HDF5 output format.
 
 ```bash
-pip install scope-profiler
+uv add scope-profiler           # in a project
+uv pip install scope-profiler   # in an existing environment
 ```
 
 ## Quick start
@@ -114,7 +115,7 @@ guide](https://max-models.github.io/scope-profiler/guide/notebook-magics/)
 for cell profiling, recursive tracing, comparisons, and exports:
 
 ```bash
-pip install "scope-profiler[notebook]"
+uv pip install "scope-profiler[notebook]"
 ```
 
 ## Documentation
@@ -151,9 +152,8 @@ It needs Node 22 or newer, an MPI implementation (`mpirun`) for the MPI
 examples, and the `docs` extra:
 
 ```bash
-python -m venv .venv
+uv venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
 make docs-install
 make docs-build
 ```
@@ -168,8 +168,8 @@ the details.
 ## Development
 
 ```bash
-pip install -e '.[dev]'
-pytest
+uv sync --extra dev
+uv run pytest
 ```
 
 See
