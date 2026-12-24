@@ -259,8 +259,12 @@ jobs:
       # each rank its own data file (parallel = true in pyproject.toml), and
       # the combine below folds them into the same report - otherwise a few
       # hundred statements of h5writer.py look permanently untested.
+      #
+      # PYTHONPATH: these scripts would import the installed package, which
+      # `source` in pyproject.toml leaves out, and record nothing.
       - name: Measure the MPI paths under coverage
         env:
+          PYTHONPATH: src
           OMPI_ALLOW_RUN_AS_ROOT: "1"
           OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
         run: |
