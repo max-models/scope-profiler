@@ -79,6 +79,11 @@ loop in the writer, a quadratic index rebuild — does not. Each
 measurement takes the minimum over several repeats, which is the robust
 estimator for a cost: noise can only ever add time.
 
+The write and read budgets are in CPU time, so waiting for a busy disk
+does not count. The write is also compared with a plain h5py write of the
+same arrays in the same run; that bound is tight enough to catch a writer
+that became twice as slow.
+
 The **scaling** assertions matter more than the absolute ones, and are
 the reason the suite catches things a benchmark would not. An absolute
 budget can only catch a change large enough to blow it; a ratio between

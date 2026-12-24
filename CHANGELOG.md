@@ -10,6 +10,8 @@
   still keep recording after `finalize()`.
 - The docs, docstrings and error messages install with uv (`uv add`, `uv pip install`,
   `uv sync --extra dev` in a clone), and `make docs-install` works in an environment without pip.
+- The budgets for writing and reading a profile are in CPU time, so a slow disk no longer fails
+  them, and a new test compares the writer with plain h5py and fails when it is twice as slow.
 - The titles of the scripts in `examples/` have at most four words; the detail is in the description.
 
 ### Added
