@@ -727,7 +727,8 @@ jobs:
       # The budgets are absolute, deliberately set ~10x above an idle laptop so
       # a loaded shared runner still passes. They catch a structural regression
       # - an allocation or a lock on the hot path, a per-event Python loop in
-      # the writer, a quadratic index rebuild - not a 2x slowdown. The scaling
+      # the writer, a quadratic index rebuild - not a 2x slowdown, except for
+      # the write, which is also compared with plain h5py. The scaling
       # assertions alongside them are what catch a change in the shape of a
       # cost, which no absolute budget reliably does.
       #

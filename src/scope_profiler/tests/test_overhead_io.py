@@ -18,10 +18,17 @@ Python loop, a quadratic index rebuild, a repack of a file far too large for
 one --- does not. Each measurement takes the *minimum* over repeats, which is
 the robust estimator for a cost.
 
+The clock is the CPU time of the process, not the wall time: publishing a
+profile waits for ``fsync``, and on a busy CI disk that wait alone was several
+times the cost of the writer. Nothing measured here starts a subprocess, whose
+CPU time this clock would miss.
+
 The scaling assertions matter more than the absolute ones. A budget can only
 catch a change big enough to blow it; a ratio between two sizes of the same
 measurement catches a change in the *shape* of the cost, which is what
-actually goes wrong here.
+actually goes wrong here. The write is also compared with a plain h5py write of
+the same arrays in the same run, which takes the speed of the machine out and
+leaves a bound tight enough to catch a writer that became twice as slow.
 
 Every measurement is printed, plus a summary table once the module finishes::
 
@@ -32,8 +39,9 @@ import gc
 import math
 import shutil
 from pathlib import Path
-from time import perf_counter_ns
+from time import process_time_ns
 
+import h5py
 import numpy as np
 import pytest
 
@@ -54,19 +62,28 @@ pytestmark = [pytest.mark.overhead, pytest.mark.slow]
 
 REPEATS = 3
 
+# Repeats of the comparison with plain h5py, whose bound is tight. Each one
+# takes milliseconds.
+COMPARISON_REPEATS = 15
+
 # Nanoseconds per event to write a profile out, including the publication
-# pass. Measured on an idle laptop: ~93 ns/event at 100k events, but ~510 at
-# 10k - the publication copy is a fixed ~2.5 ms, so a small profile is
+# pass. Measured on an idle laptop: ~105 ns/event at 100k events, but ~700 at
+# 10k - the publication copy is a fixed ~3.6 ms, so a small profile is
 # dominated by it and gets its own budget rather than one blurry number that
 # would be loose at scale and tight below it.
 WRITE_BUDGET_NS = {10_000: 8_000, 100_000: 2_000}
 
-# Nanoseconds per event to read one back. Measured: ~10-25 ns/event
-# uncompressed, ~60-70 ns/event through gzip.
+# CPU time of the writer over that of a plain h5py write of the same arrays.
+# Measured: 2.6-3.5 on tmpfs and on a disk, under coverage, and on a core shared
+# with four busy processes; 5.4 and more for a writer that does its work twice.
+WRITE_RATIO_BUDGET = 4.2
+
+# Nanoseconds per event to read one back. Measured: ~60 ns/event
+# uncompressed, ~90 ns/event through gzip.
 READ_BUDGET_NS = 1_000
 READ_COMPRESSED_BUDGET_NS = 2_000
 
-# The publication pass copies a small file object by object. Measured: ~2.3 ms.
+# The publication pass copies a small file object by object. Measured: ~3.6 ms.
 PUBLISH_BUDGET_NS = 200_000_000
 
 # Encoding and decoding are one vectorised pass over a column.
@@ -84,7 +101,7 @@ def _report(label, value, unit, budget=None):
     headroom = budget / value if value > 0 else math.inf
     print(
         f"  {label:<44s} {value:10.1f} {unit}   "
-        f"(budget {budget:.0f}, {headroom:5.1f}x headroom)",
+        f"(budget {budget:g}, {headroom:5.1f}x headroom)",
     )
 
 
@@ -98,7 +115,7 @@ def io_summary():
     print("\n\nProfile write and read cost")
     print("-" * (width + 44))
     for label, value, unit, budget in _MEASUREMENTS:
-        tail = "" if budget is None else f"   budget {budget:>12.0f}"
+        tail = "" if budget is None else f"   budget {budget:>12g}"
         print(f"{label:<{width}s}  {value:10.1f} {unit}{tail}")
     print("-" * (width + 44))
 
@@ -115,31 +132,40 @@ def _payload(regions, events, seed=0):
     return RankPayload(regions=recorded, likwid={}, likwid_environment={})
 
 
-def _best_ns(body, repeats=REPEATS):
-    """Fastest observed run of ``body``, in nanoseconds.
+def _best_ns_each(bodies, repeats=REPEATS):
+    """CPU time of the fastest run of each body, in nanoseconds.
+
+    The bodies take turns, so a machine that slows down for a while slows all
+    of them and not only one side of a comparison.
 
     The garbage collector is paused while timing, as ``timeit`` does: a
     collection scans every object the earlier tests left alive, so it would
     charge the measured code for the rest of the suite's heap. On Python 3.14
     that pushed the read-growth ratio from ~5x to over 30x in CI.
     """
-    best = math.inf
+    best = [math.inf] * len(bodies)
     gc.collect()
     enabled = gc.isenabled()
     gc.disable()
     try:
         for _ in range(repeats):
-            start = perf_counter_ns()
-            body()
-            best = min(best, perf_counter_ns() - start)
+            for index, body in enumerate(bodies):
+                start = process_time_ns()
+                body()
+                best[index] = min(best[index], process_time_ns() - start)
     finally:
         if enabled:
             gc.enable()
     return best
 
 
-def _write_ns(path, regions, events, *, ranks=1, **options):
-    """Nanoseconds to write this profile, taking the best of several runs."""
+def _best_ns(body, repeats=REPEATS):
+    """CPU time of the fastest observed run of ``body``, in nanoseconds."""
+    return _best_ns_each([body], repeats)[0]
+
+
+def _writer(path, regions, events, *, ranks=1, **options):
+    """A function that writes this profile through ``ProfilingWriter``."""
     payloads = [_payload(regions, events, seed=rank) for rank in range(ranks)]
 
     def body():
@@ -148,7 +174,39 @@ def _write_ns(path, regions, events, *, ranks=1, **options):
             for rank, payload in enumerate(payloads):
                 writer.write_rank(rank, payload)
 
-    return _best_ns(body)
+    return body
+
+
+def _write_ns(path, regions, events, **options):
+    """Nanoseconds to write this profile, taking the best of several runs."""
+    return _best_ns(_writer(path, regions, events, **options))
+
+
+def _plain_h5py_writer(path, regions, events):
+    """A function that writes the same arrays with nothing but h5py.
+
+    Resizable datasets, and the file written twice, because the profile is
+    written once and then copied into its final layout.
+    """
+    recorded = _payload(regions, events).regions
+
+    def body():
+        for _ in range(2):
+            Path(path).unlink(missing_ok=True)
+            with h5py.File(path, "w") as handle:
+                for name, columns in recorded.items():
+                    for column, values in zip(("starts", "ends"), columns, strict=True):
+                        dataset = handle.create_dataset(
+                            f"{name}/{column}",
+                            shape=(0,),
+                            maxshape=(None,),
+                            chunks=(4096,),
+                            dtype=values.dtype,
+                        )
+                        dataset.resize((len(values),))
+                        dataset[:] = values
+
+    return body
 
 
 # --- writing ----------------------------------------------------------------
@@ -162,6 +220,24 @@ def test_writing_costs_a_bounded_amount_per_event(tmp_path, events):
     budget = WRITE_BUDGET_NS[events]
     _report(f"write, {events:>7} events", per_event, "ns/event", budget)
     assert per_event < budget
+
+
+@pytest.mark.parametrize("events", [10_000, 100_000])
+def test_writing_costs_a_bounded_multiple_of_plain_h5py(tmp_path, events):
+    """The bound sits between the usual ratio and twice that ratio."""
+    ours, plain = _best_ns_each(
+        [
+            _writer(tmp_path / "ours.h5", 4, events // 4),
+            _plain_h5py_writer(tmp_path / "plain.h5", 4, events // 4),
+        ],
+        COMPARISON_REPEATS,
+    )
+
+    ratio = ours / plain
+    _report(f"write, {events:>7} events", ratio, "x plain h5py", WRITE_RATIO_BUDGET)
+    assert ratio < WRITE_RATIO_BUDGET, (
+        f"writer {ours / 1e6:.2f} ms, plain h5py {plain / 1e6:.2f} ms of CPU time"
+    )
 
 
 def test_write_cost_scales_linearly_with_events(tmp_path):
