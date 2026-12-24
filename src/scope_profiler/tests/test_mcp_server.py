@@ -185,3 +185,51 @@ class TestCompareProfilesTool:
 
         assert payload["overall"]["faster"] is True
         assert payload["overall"]["speedup"] == pytest.approx(2.0)
+
+
+def test_every_tool_passes_its_arguments_on(monkeypatch):
+    """The server only forwards: each tool reaches the function of its name."""
+    from scope_profiler.mcp_server import tools
+
+    calls = []
+
+    def recorder(name):
+        def record(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return {}
+
+        return record
+
+    arguments = {
+        "compare_profiles": {"baseline_path": "a.h5", "candidate_path": "b.h5"},
+        "run_profile": {"script_path": "s.py", "timeout_seconds": 5.0},
+        "what_if": {"file_path": "a.h5", "factor": 3.0},
+        "mpi_waits": {"file_path": "a.h5", "top_n": 4},
+        "scaling_model": {"paths": ["a.h5"], "predict": [8.0]},
+        "run_benchmark": {"config_path": "b.toml", "label": "baseline"},
+        "compare_benchmarks": {"baseline_path": "a.json", "candidate_path": "b.json"},
+        "plot_profile": {"file_paths": "a.h5", "backend": "plotly"},
+    }
+    server = create_server()
+    for name, given in arguments.items():
+        monkeypatch.setattr(tools, name, recorder(name))
+        _run(server.call_tool(name, given))
+        called, args, kwargs = calls[-1]
+        assert called == name
+        passed = [*args, *kwargs.values()]
+        assert all(value in passed for value in given.values()), name
+    assert len(calls) == len(arguments)
+
+
+def test_main_runs_the_server(monkeypatch):
+    from scope_profiler.mcp_server import server as server_module
+
+    started = []
+
+    class FakeServer:
+        def run(self):
+            started.append(True)
+
+    monkeypatch.setattr(server_module, "create_server", FakeServer)
+    server_module.main()
+    assert started == [True]

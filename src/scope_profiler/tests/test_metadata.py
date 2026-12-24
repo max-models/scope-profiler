@@ -4,6 +4,7 @@ import getpass
 import os
 import platform
 import socket
+import subprocess
 import sys
 from datetime import datetime
 
@@ -17,6 +18,9 @@ from scope_profiler.metadata import (
     collect_metadata,
     count_nodes,
 )
+
+# ``scope_profiler.metadata`` the attribute is a function, not the module.
+metadata_module = sys.modules["scope_profiler.metadata"]
 
 # A representative slice of a module-based HPC environment.
 SAMPLE_ENVIRONMENT = {
@@ -436,3 +440,39 @@ def test_finalize_skips_the_node_count_when_nothing_is_kept():
     with ProfileManager.profile_region("region"):
         pass
     assert ProfileManager.finalize(verbose=False) is None
+
+
+def test_omp_threads_fall_back_to_the_environment(monkeypatch):
+    """Without an OpenMP runtime, the first level of OMP_NUM_THREADS counts."""
+
+    def no_library(name):
+        raise OSError(name)
+
+    monkeypatch.setattr(metadata_module.ctypes, "CDLL", no_library)
+    for value, expected in (("6", 6), ("4,2", 4), ("many", 1), ("", 1)):
+        monkeypatch.setenv("OMP_NUM_THREADS", value)
+        assert metadata_module._detect_omp_num_threads() == expected
+
+
+def test_chip_information_on_macos_and_unknown_systems(monkeypatch):
+    def sysctl(returncode, stdout):
+        return lambda command, **_: subprocess.CompletedProcess(
+            command, returncode, stdout, ""
+        )
+
+    monkeypatch.setattr(metadata_module.platform, "processor", lambda: "")
+    monkeypatch.setattr(metadata_module.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(metadata_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(metadata_module.subprocess, "run", sysctl(0, "Apple M3\n"))
+    assert metadata_module._detect_chip_information() == "Apple M3"
+    monkeypatch.setattr(metadata_module.subprocess, "run", sysctl(1, ""))
+    assert metadata_module._detect_chip_information() == "arm64"
+
+    def missing(command, **_):
+        raise OSError("no sysctl")
+
+    monkeypatch.setattr(metadata_module.subprocess, "run", missing)
+    assert metadata_module._detect_chip_information() == "arm64"
+    monkeypatch.setattr(metadata_module.platform, "system", lambda: "Plan9")
+    monkeypatch.setattr(metadata_module.platform, "machine", lambda: "")
+    assert metadata_module._detect_chip_information() == "unknown"

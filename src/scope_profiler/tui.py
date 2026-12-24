@@ -360,6 +360,11 @@ def _line_table(
     )
 
 
+def _counter_rows(labels, values) -> list[tuple]:
+    """One row per counter: its label and its value on every CPU."""
+    return [(label, *row) for label, row in zip(labels, values.tolist())]
+
+
 def node_detail_text(node: BrowserNode) -> str:
     """Return a plain-text detail view for a selected navigation node."""
     kind = node.kind
@@ -700,7 +705,7 @@ def node_detail_text(node: BrowserNode) -> str:
             lines.append(
                 _line_table(
                     ("Event", *[f"CPU {cpu}" for cpu in counters.cpus]),
-                    zip(counters.event_labels, *counters.events.tolist()),
+                    _counter_rows(counters.event_labels, counters.events),
                 ),
             )
         if counters.metric_names:
@@ -708,7 +713,7 @@ def node_detail_text(node: BrowserNode) -> str:
             lines.append(
                 _line_table(
                     ("Metric", *[f"CPU {cpu}" for cpu in counters.cpus]),
-                    zip(counters.metric_names, *counters.metrics.tolist()),
+                    _counter_rows(counters.metric_names, counters.metrics),
                 ),
             )
         return "\n".join(lines)

@@ -179,8 +179,10 @@ def _symbolize_addr2line(module: str, base: int, addresses: list) -> list:
             lines = block.splitlines()
             function = lines[0] if lines else "??"
             where = lines[1] if len(lines) > 1 else "??:0"
-            file, _, line = where.rpartition(":")
-            results.append((function, file, int(line.split(":")[0] or 0)))
+            # "file:line:column"; only the GNU output style leaves the column out.
+            match = re.match(r"^(.*?):(\d+)(?::\d+)?$", where)
+            file, line = match.groups() if match else ("??", 0)
+            results.append((function, file, int(line)))
         return results
     command = [tool, "-f", "-C", "-e", module, *offsets]
     out = subprocess.run(command, capture_output=True, text=True, check=True).stdout

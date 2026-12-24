@@ -6,12 +6,16 @@ importing the ``mcp`` package at all - the ``mcp``-dependent wiring in
 ``test_mcp_server.py``.
 """
 
+import subprocess
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 
+from scope_profiler.h5writer import ProfilingWriter
+from scope_profiler.likwid_data import LikwidRegionResult
+from scope_profiler.mcp_server import tools
 from scope_profiler.mcp_server.tools import (
     ToolError,
     compare_profiles,
@@ -19,6 +23,7 @@ from scope_profiler.mcp_server.tools import (
     plot_profile,
     run_profile,
 )
+from scope_profiler.profile_manager import RankPayload
 
 NS = 1_000_000_000
 
@@ -332,3 +337,103 @@ class TestPlotProfile:
             output_dir=str(tmp_path / "figs"),
         )
         assert payload["paths"]
+
+
+class TestUnhappyPaths:
+    def test_benchmark_errors_become_tool_errors(self, tmp_path):
+        with pytest.raises(ToolError, match="Could not read benchmark config"):
+            tools.run_benchmark(str(tmp_path / "missing.toml"))
+        with pytest.raises(ToolError, match="Could not compare benchmark manifests"):
+            tools.compare_benchmarks(str(tmp_path / "a.json"), str(tmp_path / "b.json"))
+
+    def test_unreadable_profiles_become_tool_errors(self, tmp_path):
+        broken = tmp_path / "broken.h5"
+        broken.write_bytes(b"not an HDF5 file")
+        for metric in ("total", "p95"):
+            with pytest.raises(ToolError, match="as a profiling file"):
+                compare_profiles(str(broken), str(broken), metric=metric)
+            with pytest.raises(ToolError, match="missing"):
+                missing = str(tmp_path / "missing.h5")
+                compare_profiles(missing, missing, metric=metric)
+
+    def test_likwid_counters_are_averaged_over_threads(self, tmp_path):
+        path = tmp_path / "likwid.h5"
+
+        def counters(tag):
+            return LikwidRegionResult(
+                tag=tag,
+                group_name="CLOCK",
+                cpus=[0, 1],
+                times=np.array([1.0, 1.0]),
+                call_counts=np.array([2, 3]),
+                metric_names=["CPI"],
+                metrics=np.array([[1.0, 2.0]]),
+            )
+
+        with ProfilingWriter(path) as writer:
+            for rank in (0, 1):
+                writer.write_rank(
+                    rank,
+                    RankPayload(
+                        regions={"solve": (np.asarray([0]), np.asarray([NS]))},
+                        likwid={tag: counters(tag) for tag in ("solve", "init")},
+                        likwid_environment={},
+                    ),
+                )
+
+        payload = inspect_profile(str(path), ranks=[1], top_n=1)["likwid"]
+        assert payload == {
+            "ranks": [1],
+            "region_count_total": 2,
+            "region_count_returned": 1,
+            "regions": [
+                {
+                    "rank": 1,
+                    "region": "init",
+                    "group": "CLOCK",
+                    "call_count": 5,
+                    "metrics": {"CPI": 1.5},
+                },
+            ],
+        }
+
+    def test_run_profile_reports_a_timeout_and_a_missing_file(
+        self, tmp_path, monkeypatch
+    ):
+        script = tmp_path / "script.py"
+        script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        with pytest.raises(ToolError, match="timeout_seconds must be positive"):
+            run_profile(str(script), timeout_seconds=0)
+        with pytest.raises(ToolError, match="was terminated"):
+            run_profile(str(script), timeout_seconds=0.5)
+
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        with pytest.raises(ToolError, match="produced no output file"):
+            run_profile(str(script), only_user_code=False, script_args=["-n", "2"])
+        assert "--all" in commands[0]
+        assert commands[0][-3:] == [str(script), "-n", "2"]
+
+    def test_plot_profile_checks_its_arguments(self, baseline_file, tmp_path):
+        with pytest.raises(ToolError, match="at least one path"):
+            plot_profile([])
+        with pytest.raises(ToolError, match="backend must be"):
+            plot_profile(str(baseline_file), backend="ascii")
+        with pytest.raises(ToolError, match="only applies to"):
+            plot_profile(str(baseline_file), x_field="num_ranks")
+        with pytest.raises(ToolError, match="top_n must be"):
+            compare_profiles(str(baseline_file), str(baseline_file), top_n=-1)
+
+    def test_plot_that_writes_nothing_is_an_error(
+        self, baseline_file, tmp_path, monkeypatch
+    ):
+        from scope_profiler import plotting_scripts
+
+        monkeypatch.setattr(plotting_scripts, "plot_gantt", lambda **_: None)
+        with pytest.raises(ToolError, match="Plot was not generated"):
+            plot_profile(str(baseline_file), output_dir=str(tmp_path / "plots"))

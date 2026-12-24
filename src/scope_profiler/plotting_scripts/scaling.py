@@ -12,6 +12,7 @@ from scope_profiler.plotting_scripts._utils import (
     _as_runs,
     _get_cmap_colors,
     _hover_region,
+    _normalize_ranks,
     _to_hex,
     _write_csv,
     _write_json,
@@ -126,6 +127,7 @@ def plot_speedup(
     """
     Canvas = _ps._get_canvas()
     runs = _as_runs(profiling_data)
+    ranks = _normalize_ranks(ranks)
     if not runs:
         # Not this rank's job; rank 0 draws it.
         return
@@ -368,6 +370,7 @@ def _weak_scaling_curve(
     spec = _WEAK_SCALING_KINDS[kind]
     Canvas = _ps._get_canvas()
     runs = _as_runs(profiling_data)
+    ranks = _normalize_ranks(ranks)
     if not runs:
         return
     if len(runs) < 2:
@@ -667,6 +670,7 @@ def plot_scaling_efficiency(
     """Plot parallel scaling efficiency (measured speedup / ideal speedup)."""
     Canvas = _ps._get_canvas()
     runs = _as_runs(profiling_data)
+    ranks = _normalize_ranks(ranks)
     if not runs:
         return
     if len(runs) < 2:
