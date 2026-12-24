@@ -1,6 +1,6 @@
 """
-Inspecting a region's source code
-==================================
+Region source code
+==================
 
 Every region can remember where it was defined in your code: the ``with``
 block for the context-manager form, or the whole function body for the

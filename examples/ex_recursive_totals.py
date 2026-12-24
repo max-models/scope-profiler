@@ -1,6 +1,6 @@
 """
-Totals of recursive regions and of their children
-=================================================
+Totals of recursive regions
+===========================
 
 A recursive region is one row in the summary: its call count includes every
 level of the recursion, but its total only adds up the outermost calls, since

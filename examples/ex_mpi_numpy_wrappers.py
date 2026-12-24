@@ -1,4 +1,6 @@
-"""Profile exact-size NumPy buffer operations with mpi4py.
+"""MPI with NumPy buffers.
+
+Profile exact-size NumPy buffer operations with mpi4py.
 
 Run with at least two ranks:
 

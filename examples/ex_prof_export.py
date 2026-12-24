@@ -1,6 +1,8 @@
 """
-Reading a run with pstats and SnakeViz
-======================================
+Export to pstats
+================
+
+Reading a run with pstats and SnakeViz.
 
 ``.prof`` is the format ``cProfile`` writes and ``pstats``, SnakeViz, gprof2dot
 and friends read. Exporting to it buys the whole ecosystem of viewers that

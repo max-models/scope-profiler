@@ -1,4 +1,6 @@
-"""Collect Linux CPU performance counters for profiled regions.
+"""Linux CPU counters.
+
+Collect Linux CPU performance counters for profiled regions.
 
 Install the optional Rust-backed counter integration first::
 

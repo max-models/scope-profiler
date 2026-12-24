@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Generate the example plots shown in the README
-================================================
+README figures
+==============
+
+Generate the example plots shown in the README.
 
 Runs a small illustrative workload (a mock PDE timestep loop with nested
 and self-recursive regions) through scope-profiler and renders the Gantt

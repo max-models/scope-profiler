@@ -10,6 +10,7 @@
   still keep recording after `finalize()`.
 - The docs, docstrings and error messages install with uv (`uv add`, `uv pip install`,
   `uv sync --extra dev` in a clone), and `make docs-install` works in an environment without pip.
+- The titles of the scripts in `examples/` have at most four words; the detail is in the description.
 
 ### Added
 

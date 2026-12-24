@@ -1,6 +1,6 @@
 """
-Profiling class methods with scope-profiler
-============================================
+Class methods
+=============
 
 This example shows how to attach ``@ProfileManager.profile`` decorators to
 individual methods of a class so that each method gets its own named region

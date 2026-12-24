@@ -1,4 +1,6 @@
-"""Compare compute intensity and cache pressure with perf-event plots.
+"""Perf-event plots.
+
+Compare compute intensity and cache pressure with perf-event plots.
 
 Requires Linux perf permissions and the plotting extra::
 

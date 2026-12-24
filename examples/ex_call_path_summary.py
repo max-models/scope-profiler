@@ -1,4 +1,6 @@
-"""Show that same-named regions are summarized separately by call path.
+"""Summary by call path.
+
+Same-named regions are summarized separately by call path.
 
 Run with ``python examples/ex_call_path_summary.py``.  The summary contains
 two ``c`` rows: one below ``a`` (three short calls) and one below ``b`` (two
