@@ -1,6 +1,6 @@
 """
-Two runs to compare in an HTML report
-=====================================
+HTML report comparison
+======================
 
 This example profiles the same toy solver twice and writes one profiling file
 per case, ready for ``scope-profiler report``:

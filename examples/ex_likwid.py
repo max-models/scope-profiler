@@ -1,4 +1,6 @@
-"""Profile regions with LIKWID hardware counters and read the counters back.
+"""LIKWID hardware counters.
+
+Profile regions with LIKWID hardware counters and read the counters back.
 
 Run this under LIKWID's marker mode, otherwise LIKWID collects nothing::
 

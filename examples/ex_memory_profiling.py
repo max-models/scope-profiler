@@ -1,4 +1,6 @@
-"""Capture memory allocations with Memray alongside region timings.
+"""Memory allocations with Memray.
+
+Capture memory allocations with Memray alongside region timings.
 
 Install the optional dependency, then run this example::
 

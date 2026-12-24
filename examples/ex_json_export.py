@@ -1,6 +1,8 @@
 """
-Writing a run as JSON instead of HDF5
-=====================================
+JSON output
+===========
+
+Writing a run as JSON instead of HDF5.
 
 HDF5 is the default output and stays the better choice for a long run: it is
 read back column by column rather than whole, and it is the only format the

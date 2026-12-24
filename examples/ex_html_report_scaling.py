@@ -1,6 +1,6 @@
 """
-A scaling comparison in an HTML report
-======================================
+HTML scaling report
+===================
 
 This example runs the same toy solver on 1, 2 and 4 MPI ranks and writes one
 profiling file per run, ready for a comparison report. With runs of different

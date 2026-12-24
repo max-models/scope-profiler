@@ -1,4 +1,6 @@
-"""Profile concurrent threads, and the await time of asyncio tasks.
+"""Threads and asyncio.
+
+Profile concurrent threads, and the await time of asyncio tasks.
 
 Run with::
 

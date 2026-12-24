@@ -1,6 +1,8 @@
 """
-Post-processing straight from memory, serial or under MPI
-=========================================================
+Results from memory
+===================
+
+Post-processing straight from memory, serial or under MPI.
 
 ``ProfileManager.session(return_results=True)`` hands back the run's data as a
 ``ProfilingResults`` --- the same post-processing API ``read_h5()`` gives you,

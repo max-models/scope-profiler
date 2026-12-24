@@ -1,4 +1,6 @@
-"""Profile only aggregate timing statistics.
+"""Aggregate statistics only.
+
+Profile only aggregate timing statistics.
 
 Run with::
 

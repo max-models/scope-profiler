@@ -1,4 +1,6 @@
-"""Manually profile every tenth timestep.
+"""Pause and resume.
+
+Manually profile every tenth timestep.
 
 Run with::
 
