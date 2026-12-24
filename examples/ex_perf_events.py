@@ -2,7 +2,7 @@
 
 Install the optional Rust-backed counter integration first::
 
-    pip install 'scope-profiler[perf-events]'
+    uv pip install 'scope-profiler[perf-events]'
     python examples/ex_perf_events.py
 
 The example remains usable without that extra: scope-profiler falls back to

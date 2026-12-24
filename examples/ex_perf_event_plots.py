@@ -2,7 +2,7 @@
 
 Requires Linux perf permissions and the plotting extra::
 
-    pip install 'scope-profiler[perf-events,pproc]'
+    uv pip install 'scope-profiler[perf-events,pproc]'
     python examples/ex_perf_event_plots.py
 
 The two regions are intentionally different: matrix multiplication does much

@@ -2,7 +2,7 @@
 title: Profiling jobs
 ---
 
-> **Install for this page:** `pip install scope-profiler`. Nothing extra: the
+> **Install for this page:** `uv pip install scope-profiler`. Nothing extra: the
 > job driver only writes and submits shell scripts. The profiled program
 > brings its own MPI.
 
@@ -130,7 +130,7 @@ driver runs on (a login node), e.g. to compile the code:
 
 ```toml
 [case]
-prepare = ["make", "-j8"]     # or a shell line: "pip install -e . && make"
+prepare = ["make", "-j8"]     # or a shell line: "uv pip install -e . && make"
 ```
 
 It runs in the case directory with the case's `env` (`{case_dir}` and `{label}`

@@ -2,7 +2,7 @@
 title: C and C++
 ---
 
-> **Install for this page:** `pip install scope-profiler` supplies the C/C++
+> **Install for this page:** `uv pip install scope-profiler` supplies the C/C++
 > sources. Building the examples requires a C99 compiler (and a C++11 compiler
 > for the RAII wrapper); no Python extra is required.
 

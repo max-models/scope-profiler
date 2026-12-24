@@ -43,7 +43,7 @@ SP_INCLUDE := $(shell $(PYTHON) -c "import scope_profiler.native_trace as t; pri
 ifeq ($(strip $(SP_SOURCE)),)
 ifneq ($(MAKECMDGOALS),clean)
 $(error Cannot locate scope_profiler.c. Is scope-profiler installed for \
-$(PYTHON)? Try `pip install -e .` from the repository root, or point PYTHON \
+$(PYTHON)? Try `uv pip install -e .` from the repository root, or point PYTHON \
 at the interpreter that has it: make PYTHON=/path/to/python)
 endif
 endif

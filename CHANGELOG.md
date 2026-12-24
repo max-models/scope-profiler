@@ -8,6 +8,8 @@
   next `setup()` or `session()`, instead of recording at full cost into buffers that were never
   written. `run.results` and `last_results()` are kept. `setup()`/`finalize()` used directly
   still keep recording after `finalize()`.
+- The docs, docstrings and error messages install with uv (`uv add`, `uv pip install`,
+  `uv sync --extra dev` in a clone), and `make docs-install` works in an environment without pip.
 
 ### Added
 

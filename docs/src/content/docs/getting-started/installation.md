@@ -10,7 +10,8 @@ title: Installation
 Install the latest release from [PyPI](https://pypi.org/project/scope-profiler/):
 
 ```bash
-pip install scope-profiler
+uv add scope-profiler           # in a project
+uv pip install scope-profiler   # in an existing environment
 ```
 
 This pulls in all hard dependencies: **numpy**, **h5py**, and **tabulate**
@@ -23,19 +24,19 @@ with the bracket syntax:
 
 | Extra           | Install command                               | What it adds |
 | --------------- | --------------------------------------------- | ------------ |
-| `compression`   | `pip install "scope-profiler[compression]"`  | Compressed HDF5 output via `hdf5plugin` |
-| `fortran`       | `pip install "scope-profiler[fortran]"`      | Meson and Ninja for the Python/Fortran example build |
-| `likwid`        | `pip install "scope-profiler[likwid]"`       | LIKWID hardware counters via [pylikwid](https://github.com/RRZE-HPC/pylikwid) |
-| `line-profiler` | `pip install "scope-profiler[line-profiler]"` | Line-by-line profiling via [line_profiler](https://github.com/pyutils/line_profiler) |
-| `mcp`           | `pip install "scope-profiler[mcp]"`         | The `scope-profiler-mcp` server (see [MCP server for AI coding agents](/scope-profiler/guide/mcp/)) |
-| `mpi`           | `pip install "scope-profiler[mpi]"`         | MPI support via [mpi4py](https://mpi4py.readthedocs.io/) |
-| `notebook`      | `pip install "scope-profiler[notebook]"`    | IPython and the notebook magics |
-| `nvtx`          | `pip install "scope-profiler[nvtx]"`        | NVTX ranges for NVIDIA Nsight profiling |
-| `perf-events`   | `pip install "scope-profiler[perf-events]"` | Built-in Linux hardware counters |
-| `pproc`         | `pip install "scope-profiler[pproc]"`       | Plotting backends (including PyVis call graphs), pandas DataFrames, JupyterLab, SnakeViz, and TUI plotting |
-| `tui`           | `pip install "scope-profiler[tui]"`         | Text-only interactive browsing; add `pproc` for its plots |
-| `extras`        | `pip install "scope-profiler[extras]"`      | All broadly installable runtime integrations above except LIKWID |
-| `dev`           | `pip install "scope-profiler[dev]"`         | Development, tests, documentation, and runtime integrations |
+| `compression`   | `uv pip install "scope-profiler[compression]"`  | Compressed HDF5 output via `hdf5plugin` |
+| `fortran`       | `uv pip install "scope-profiler[fortran]"`      | Meson and Ninja for the Python/Fortran example build |
+| `likwid`        | `uv pip install "scope-profiler[likwid]"`       | LIKWID hardware counters via [pylikwid](https://github.com/RRZE-HPC/pylikwid) |
+| `line-profiler` | `uv pip install "scope-profiler[line-profiler]"` | Line-by-line profiling via [line_profiler](https://github.com/pyutils/line_profiler) |
+| `mcp`           | `uv pip install "scope-profiler[mcp]"`         | The `scope-profiler-mcp` server (see [MCP server for AI coding agents](/scope-profiler/guide/mcp/)) |
+| `mpi`           | `uv pip install "scope-profiler[mpi]"`         | MPI support via [mpi4py](https://mpi4py.readthedocs.io/) |
+| `notebook`      | `uv pip install "scope-profiler[notebook]"`    | IPython and the notebook magics |
+| `nvtx`          | `uv pip install "scope-profiler[nvtx]"`        | NVTX ranges for NVIDIA Nsight profiling |
+| `perf-events`   | `uv pip install "scope-profiler[perf-events]"` | Built-in Linux hardware counters |
+| `pproc`         | `uv pip install "scope-profiler[pproc]"`       | Plotting backends (including PyVis call graphs), pandas DataFrames, JupyterLab, SnakeViz, and TUI plotting |
+| `tui`           | `uv pip install "scope-profiler[tui]"`         | Text-only interactive browsing; add `pproc` for its plots |
+| `extras`        | `uv pip install "scope-profiler[extras]"`      | All broadly installable runtime integrations above except LIKWID |
+| `dev`           | `uv pip install "scope-profiler[dev]"`         | Development, tests, documentation, and runtime integrations |
 
 `pproc` is the name of an installation extra, not a CLI subcommand. Use
 `scope-profiler plot`, `scope-profiler inspect`, `scope-profiler report`, or
@@ -49,13 +50,13 @@ if the `line-profiler` extra is not installed, as `use_likwid=True` does for
 
 ## Development install
 
-Clone the repository and install in editable mode with all development
-dependencies:
+Clone the repository and let [uv](https://docs.astral.sh/uv/) install it in editable mode
+with all development dependencies, in `.venv`:
 
 ```bash
 git clone https://github.com/max-models/scope-profiler.git
 cd scope-profiler
-pip install -e ".[dev]"
+uv sync --extra dev
 ```
 
 ### LIKWID (optional)
@@ -67,7 +68,7 @@ installed on the system. See the
 [LIKWID documentation](https://github.com/RRZE-HPC/likwid/wiki) for
 build instructions.
 
-`pip install "scope-profiler[likwid]"` installs the `pylikwid` bindings, but
+`uv pip install "scope-profiler[likwid]"` installs the `pylikwid` bindings, but
 they build against an existing LIKWID installation — install (or
 `module load`) LIKWID first.
 

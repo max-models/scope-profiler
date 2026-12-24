@@ -1,6 +1,6 @@
 # Profiling overhead
 
-> **Install for this page:** `pip install "scope-profiler[pproc]"`; the
+> **Install for this page:** `uv pip install "scope-profiler[pproc]"`; the
 > benchmark uses maxplotlib to save its result as a figure.
 
 scope-profiler is designed for production HPC workloads where

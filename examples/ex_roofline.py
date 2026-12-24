@@ -3,7 +3,7 @@
 Install the plotting and LIKWID extras, then run under a FLOPS group that
 reports both a FLOP rate and memory bandwidth, for example::
 
-    pip install 'scope-profiler[likwid,pproc]'
+    uv pip install 'scope-profiler[likwid,pproc]'
     likwid-perfctr -C 0-3 -g FLOPS_DP -m python examples/ex_roofline.py
 
 Supply measured machine ceilings below for a true roofline.  Omitting either

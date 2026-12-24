@@ -3,7 +3,7 @@ title: LIKWID counters
 ---
 
 > **Install for this page:** install LIKWID on the system first, then run
-> `pip install "scope-profiler[likwid]"`. Plotting recorded counters also needs
+> `uv pip install "scope-profiler[likwid]"`. Plotting recorded counters also needs
 > `scope-profiler[pproc]`.
 
 scope-profiler can wrap every profiled region in a
@@ -16,7 +16,7 @@ file next to the timings.
 ## Installation
 
 ```bash
-pip install "scope-profiler[likwid]"
+uv pip install "scope-profiler[likwid]"
 ```
 
 `pylikwid` builds against an existing LIKWID installation, so install (or

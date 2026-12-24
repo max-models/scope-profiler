@@ -2,9 +2,9 @@
 title: MCP server
 ---
 
-> **Install for this page:** `pip install "scope-profiler[mcp]"`. To use the
+> **Install for this page:** `uv pip install "scope-profiler[mcp]"`. To use the
 > optional `plot_profile` tool too, install
-> `pip install "scope-profiler[mcp,pproc]"`.
+> `uv pip install "scope-profiler[mcp,pproc]"`.
 
 [MCP](https://modelcontextprotocol.io) (Model Context Protocol) is a standard
 way for an AI coding agent - Claude Code, or any other MCP-capable client --
@@ -43,16 +43,16 @@ the same as it would from a `git diff` and your instructions.
 ## Installing
 
 ```bash
-pip install "scope-profiler[mcp]"
+uv pip install "scope-profiler[mcp]"
 ```
 
-This is a separate extra from the base install: `pip install scope-profiler`
+This is a separate extra from the base install: `uv pip install scope-profiler`
 alone does not pull in the `mcp` package, so normal profiling and the
 `scope-profiler` CLI are unaffected either way. `plot_profile` (see below)
 additionally needs the `pproc` extra, exactly as `scope-profiler plot` does:
 
 ```bash
-pip install "scope-profiler[mcp,pproc]"
+uv pip install "scope-profiler[mcp,pproc]"
 ```
 
 ## Starting the server
@@ -118,7 +118,7 @@ extra was only installed into a project virtualenv), the process crashes
 immediately on import and the client reports a generic closed-connection
 error rather than the underlying `ModuleNotFoundError`. Run
 `scope-profiler-mcp` directly in a terminal to see the real traceback, then
-either `pip install "scope-profiler[mcp]"` into the interpreter actually on
+either `uv pip install "scope-profiler[mcp]"` into the interpreter actually on
 `PATH`, or point `command`/`args` at the virtualenv interpreter as shown
 above.
 
