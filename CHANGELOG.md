@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+
+## 0.10.0 - 2026-12-25
+
 ### Changed
 
 - A `session()` turns profiling off when its block exits: the manager is left as `reset()`
