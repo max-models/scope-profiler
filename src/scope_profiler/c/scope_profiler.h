@@ -58,10 +58,24 @@
  * Timestamps come from the same OS clock CPython's `time.perf_counter_ns()`
  * uses, so regions recorded here share an epoch with regions recorded by the
  * Python API in the same process, and land on one timeline.
+ *
+ * Threads. Any number of threads (pthreads, OpenMP, std::thread) may record
+ * into one profiler at once. Each thread records into its own lane, with no
+ * lock on the way in or out of a region, and the output keeps which thread
+ * made every call: the readers show a thread table and per-thread time, and
+ * reconstruct each thread's call stack separately. A region's statistics are
+ * over all its threads. Register regions from any thread; a handle is valid
+ * on every thread. Pauses (sp_profiler_pause()) and the cross-region stack
+ * of sp_profiler_end_last()/sp_profiler_work() are per thread; tags, enabled
+ * states and sampling rates are shared. Write and reset only while no other
+ * thread is inside a region - sp_profiler_flush(), sp_profiler_finalize()
+ * and sp_profiler_reset() read every thread's data - e.g. after an OpenMP
+ * parallel region, or once the workers are joined. Link with -pthread.
  */
 #ifndef SCOPE_PROFILER_H
 #define SCOPE_PROFILER_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -70,8 +84,12 @@ extern "C" {
 
 /* Trace format version written for this profiler; keep in step with
  * native_trace.py. Version 2 added per-region source location, version 3 the
- * work of each call (sp_work()); readers accept every earlier version. */
-#define SP_FORMAT_VERSION 3
+ * work of each call (sp_work()), version 4 per-region tags and exact call
+ * statistics (so a region can keep fewer timeline events than it had calls,
+ * see sp_profiler_set_region_sampling()) and the measured cost of one
+ * begin/end pair, version 5 the thread table and the thread of every call.
+ * Readers accept every earlier version. */
+#define SP_FORMAT_VERSION 5
 
 /* Returned by sp_region()/sp_region_at() when profiling is not running.
  * sp_begin/sp_end ignore it, so unprofiled builds need no conditionals at the
@@ -115,6 +133,7 @@ typedef struct {
     sp_profiler *profiler;
     int region;
     int64_t slot;  /* internal; -1 marks a scope with nothing left to end */
+    void *lane;    /* internal: the thread that opened it */
 } sp_scope;
 
 /* ---------------------------------------------------------------------- */
@@ -152,7 +171,7 @@ sp_output_format sp_default_output_format(void);
  * sp_profiler_output_path() reflects the new one afterwards.
  *
  * Returns SP_OK, SP_ERR_INACTIVE for a NULL or finalized profiler, or
- * SP_ERR_UNSUPPORTED when SP_OUTPUT_HDF5 is asked of a build without HDF5 --
+ * SP_ERR_UNSUPPORTED when SP_OUTPUT_HDF5 is asked of a build without HDF5 -
  * in which case the profiler keeps the format it had, so a program that
  * always asks for HDF5 still produces a trace on a build without it. */
 int sp_profiler_set_output_format(sp_profiler *profiler, sp_output_format format);
@@ -295,6 +314,120 @@ const char *sp_profiler_output_path(const sp_profiler *profiler);
 sp_status sp_profiler_last_error(const sp_profiler *profiler);
 
 /* ---------------------------------------------------------------------- */
+/* Turning regions off: tags, single regions, pauses, sampling.            */
+/* ---------------------------------------------------------------------- */
+
+/* Like sp_profiler_region_at(), but the region also carries `tag`, which
+ * makes it opt-in: it records nothing until the tag is enabled with
+ * sp_profiler_enable_tag(), or through the SCOPE_PROFILER_ENABLE_TAGS
+ * environment variable (a comma-separated list read by sp_create(); "*"
+ * enables every tag) - the same variable the Python API reads for its
+ * library regions. A region without a tag is always on.
+ *
+ * A disabled region costs a few nanoseconds per begin/end pair and reads no
+ * clock. tag may be NULL (an ordinary region). The first tag a name is
+ * registered with sticks, as for the source location: a later registration
+ * with a different tag keeps the first one, and one without a tag never
+ * removes it. */
+int sp_profiler_region_tagged(
+    sp_profiler *profiler,
+    const char *name,
+    const char *tag,
+    const char *source_file,
+    int source_line);
+
+/* sp_profiler_region_tagged() with the call site filled in. */
+#define SP_PROFILER_REGION_TAGGED(profiler, name, tag) \
+    sp_profiler_region_tagged((profiler), (name), (tag), __FILE__, __LINE__)
+
+/* Enable or disable every region carrying `tag`. "*" stands for every tag:
+ * enabling it turns on all tagged regions, disabling it forgets every tag
+ * enabled so far. A tag disabled after "*" was enabled stays off, until it is
+ * enabled again. Regions given an explicit state with
+ * sp_profiler_set_region_enabled() keep it. Returns SP_OK, or
+ * SP_ERR_INACTIVE for a NULL profiler or tag (SP_ERR_NO_MEMORY if the tag
+ * could not be stored). */
+int sp_profiler_enable_tag(sp_profiler *profiler, const char *tag);
+int sp_profiler_disable_tag(sp_profiler *profiler, const char *tag);
+
+/* Whether regions carrying `tag` are enabled on this profiler. */
+int sp_profiler_tag_enabled(const sp_profiler *profiler, const char *tag);
+
+/* The tag a region was registered with, or NULL if it has none or region is
+ * out of range. */
+const char *sp_profiler_region_tag(const sp_profiler *profiler, int region);
+
+/* Turn one region on (1) or off (0), overriding its tag; -1 returns it to
+ * following its tag. Calls already open finish normally. Returns SP_OK, or
+ * SP_ERR_INACTIVE for a NULL profiler or an invalid region. */
+int sp_profiler_set_region_enabled(sp_profiler *profiler, int region, int enabled);
+
+/* Whether a region currently records (its own state, ignoring pauses). */
+int sp_profiler_region_enabled(const sp_profiler *profiler, int region);
+
+/* Stop recording every region on the calling thread until the matching
+ * sp_profiler_resume(), for the dynamic extent of a hot loop - including
+ * regions inside library code it calls, which need no change. Other threads
+ * keep recording: a pause belongs to the code that took it. Pauses nest:
+ * recording resumes when every pause has been resumed. Calls opened before
+ * the pause finish and are timed normally; calls opened during it record
+ * nothing, even if they end after it. */
+void sp_profiler_pause(sp_profiler *profiler);
+void sp_profiler_resume(sp_profiler *profiler);
+
+/* Whether the calling thread is inside at least one sp_profiler_pause(). */
+int sp_profiler_is_paused(const sp_profiler *profiler);
+
+/* Name the calling thread in the thread table, e.g. "io" or "worker 3".
+ * Threads are otherwise called "main" and "thread <index>". Returns SP_OK,
+ * SP_ERR_INACTIVE for a NULL or inactive profiler or a NULL name, or
+ * SP_ERR_NO_MEMORY. Names are cut at 63 bytes. */
+int sp_profiler_set_thread_name(sp_profiler *profiler, const char *name);
+
+/* The calling thread's row in the thread table, giving it one if it has
+ * none yet; -1 for a NULL or inactive profiler, or when no row can be made. */
+int sp_profiler_thread_index(sp_profiler *profiler);
+
+/* How many threads have used the profiler. */
+int sp_profiler_num_threads(const sp_profiler *profiler);
+
+/* How many of a region's calls keep their start/end timestamps in the
+ * timeline: every one (keep_every = 1, the default), the first and then one
+ * in every keep_every calls (> 1), or none (0: statistics only). Every call
+ * is still timed and counted, so the region's count, total, minimum,
+ * maximum, mean and spread stay exact; only the per-call events, and with
+ * them the memory (16 bytes per kept call), are thinned out.
+ *
+ * For hot loops whose regions would otherwise fill memory. Readers report
+ * such a region with its exact statistics; the timeline and the call graph
+ * see only the kept calls, so the time of the other calls stays in the
+ * enclosing region's exclusive time. Returns SP_OK, or SP_ERR_INACTIVE for a
+ * NULL profiler, an invalid region or a negative keep_every. */
+int sp_profiler_set_region_sampling(sp_profiler *profiler, int region, int64_t keep_every);
+
+/* A number identifying this profiler instance, unique within the process and
+ * never reused (0 for NULL). Lets a cache of region handles tell that the
+ * profiler it resolved them on has been replaced, e.g. by a second
+ * sp_init(), even if the new one landed at the same address. */
+uint64_t sp_profiler_id(const sp_profiler *profiler);
+
+/* What one sp_profiler_begin()/sp_profiler_end() pair costs on this machine,
+ * in nanoseconds, measured once per process (a negative value if it could
+ * not be). Written into the output, where `scope-profiler inspect` uses it
+ * to flag regions whose calls are too short, or too many, to time
+ * accurately. */
+double sp_call_overhead_ns(void);
+
+/* Whether region timestamps come from the CPU's cycle counter (1) or from
+ * the OS clock (0). The cycle counter (x86-64 invariant TSC, AArch64
+ * CNTVCT) is read in a few nanoseconds instead of the ~20 ns clock_gettime()
+ * takes, and is converted to the OS clock's nanoseconds on output, so the
+ * timeline stays the one Python shares. Off when the CPU does not guarantee
+ * a constant rate, when compiled with SP_NO_TSC, or when the environment
+ * sets SCOPE_PROFILER_NATIVE_CLOCK=os. */
+int sp_uses_cycle_counter(void);
+
+/* ---------------------------------------------------------------------- */
 /* Global convenience API: a hidden default sp_profiler, one per process.  */
 /* ---------------------------------------------------------------------- */
 
@@ -325,6 +458,29 @@ void sp_end(int region);
 /* sp_profiler_work() against the default context. */
 int sp_work(double amount);
 
+/* sp_profiler_region_tagged() against the default context. */
+int sp_region_tagged(
+    const char *name,
+    const char *tag,
+    const char *source_file,
+    int source_line);
+
+/* sp_region_tagged(name, tag, ...) with the call site filled in. */
+#define SP_REGION_TAGGED(name, tag) sp_region_tagged((name), (tag), __FILE__, __LINE__)
+
+/* The tag, region, pause and sampling switches against the default context. */
+int sp_enable_tag(const char *tag);
+int sp_disable_tag(const char *tag);
+int sp_set_region_enabled(int region, int enabled);
+int sp_set_region_sampling(int region, int64_t keep_every);
+void sp_pause(void);
+void sp_resume(void);
+
+/* sp_profiler_set_thread_name() and sp_profiler_thread_index() against the
+ * default context. */
+int sp_set_thread_name(const char *name);
+int sp_thread_index(void);
+
 /* Number of times a region was entered. Readable after sp_finalize(). */
 int64_t sp_num_calls(int region);
 
@@ -350,8 +506,64 @@ const char *sp_output_path(void);
 /* sp_profiler_finalize() against the default context. */
 int sp_finalize(void);
 
+/* One file for a whole MPI run, without a merge step.
+ *
+ * sp_profiler_finalize_to_buffer() ends `profiler` like sp_profiler_finalize()
+ * but writes nothing: it packs the regions, their events and the thread table
+ * into a malloc()ed buffer (free() it), for sending to another rank of the
+ * same program. sp_write_merged_profile() then writes the buffers of every
+ * rank to `path` as one profile, in the multi-rank layout of a Python MPI
+ * run - no `scope-profiler import-native` needed. It needs an SP_USE_HDF5
+ * build (SP_ERR_UNSUPPORTED otherwise), and the buffers must come from the
+ * same build. `label` names the run (NULL for none). Both return an
+ * sp_status; scope_profiler_mpi.hpp's sp::mpi::finalize() does the gather.
+ * The line samples of sp_start_sampling() are not carried. */
+int sp_profiler_finalize_to_buffer(sp_profiler *profiler, void **buffer, size_t *size);
+int sp_write_merged_profile(
+    const char *path,
+    const char *label,
+    const void *const *buffers,
+    const size_t *sizes,
+    int count);
+
+/* The prefix the profiler was created with (NULL for a NULL profiler). */
+const char *sp_profiler_output_prefix(const sp_profiler *profiler);
+
+/* Starting without sp_init().
+ *
+ * When the environment sets SCOPE_PROFILER_NATIVE_PREFIX, the default context
+ * starts itself on its first use - the first sp_region*() call, or the first
+ * SP_PROFILE_SCOPE in C++ - as if sp_init(prefix, rank) had been called, and
+ * writes its output when the process exits. The rank is read from
+ * SCOPE_PROFILER_NATIVE_RANK, else from the MPI launcher (OMPI_COMM_WORLD_RANK,
+ * PMI_RANK, PMIX_RANK, MV2_COMM_WORLD_RANK, SLURM_PROCID), else 0. So a
+ * program needs only its regions:
+ *
+ *     SCOPE_PROFILER_NATIVE_PREFIX=profile ./program   # profile_rank00000.h5
+ *
+ * An explicit sp_init() always wins: it is never replaced by an automatic
+ * start, and one made before the first use leaves the variable unread. With
+ * SCOPE_PROFILER_NATIVE_PID also set, only the process with that id starts,
+ * so child processes that inherit the environment stay off.
+ *
+ * This is how the Python API collects the native regions of a library loaded
+ * into a profiled Python process: setup() sets these variables, and
+ * finalize() calls sp_handoff() in every loaded library that exports it. */
+
+/* Finalize the default context if it was started automatically (see above)
+ * and return the path it wrote, or NULL if there was nothing to write or the
+ * write failed; an sp_init() context is left alone. Either way, the next use
+ * of the default context reads the environment again, so a later run can
+ * start it anew. The returned string stays valid until the next call. Has
+ * default symbol visibility even in a build with -fvisibility=hidden (as
+ * Python extension modules are), so a host can find it with dlsym(). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
+const char *sp_handoff(void);
+
 /* The profiler behind every function above. NULL until sp_init() has been
- * called at least once; non-NULL (though possibly inactive, e.g. after
+ * called at least once (or the default context started itself, see above); non-NULL (though possibly inactive, e.g. after
  * sp_finalize()) from then on, even across a later sp_finalize().
  *
  * Exists so wrapper code (e.g. scope_profiler.hpp's RAII class) can use the
@@ -369,8 +581,11 @@ sp_profiler *sp_default_profiler(void);
  * file:line afterwards, which needs the program built with -g.
  *
  * It is statistical: a region needs a few hundred samples for stable line
- * numbers, and time spent outside every region is not recorded. One thread
- * per process is supported. Available on Linux and macOS (x86-64, arm64);
+ * numbers, and time spent outside every region is not recorded. The timer
+ * counts the CPU time of the whole process and interrupts whichever thread
+ * is running, so a sample is attributed to that thread's innermost region;
+ * busy threads are sampled in proportion to the CPU they use. Available on
+ * Linux and macOS (x86-64, arm64);
  * elsewhere, or with SP_NO_SAMPLING defined, SP_ERR_UNSUPPORTED is returned.
  * Setting SCOPE_PROFILER_SAMPLE_HZ makes sp_init() start sampling itself.
  *

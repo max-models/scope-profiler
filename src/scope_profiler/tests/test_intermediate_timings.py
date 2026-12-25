@@ -36,6 +36,33 @@ def test_current_timings_reports_the_running_session(aggregation_mode):
         assert list(sp.current_timings(["step", "solver.io"])) == ["step", "solver.io"]
 
 
+@pytest.mark.parametrize("aggregation_mode", [False, True])
+def test_current_timings_reports_the_exclusive_times(aggregation_mode):
+    with sp.session(
+        deactivate_file_output=True, aggregation_mode=aggregation_mode, verbose=False
+    ):
+        for _ in range(3):
+            with sp.region("step"):
+                sum(range(20_000))
+                with sp.region("push"):
+                    sum(range(50_000))
+                    with sp.region("kernel"):
+                        sum(range(50_000))
+        timings = sp.current_timings()
+        step, push, kernel = (timings[name] for name in ("step", "push", "kernel"))
+        # the leaf's own time is all of it; a parent's is its own less its child's
+        assert kernel["exclusive"] == pytest.approx(kernel["total"])
+        assert push["exclusive"] == pytest.approx(push["total"] - kernel["total"])
+        assert step["exclusive"] == pytest.approx(step["total"] - push["total"])
+        # the exclusive times stack up to the outermost region's time
+        own = sum(t["exclusive"] for t in timings.values())
+        assert own == pytest.approx(step["total"])
+        # a region left out still takes its time out of its parent's
+        assert sp.current_timings("step")["step"]["exclusive"] == pytest.approx(
+            step["exclusive"]
+        )
+
+
 def test_current_timings_leaves_out_open_calls():
     with sp.session(deactivate_file_output=True, verbose=False):
         with sp.region("outer"):
@@ -69,3 +96,26 @@ def test_format_seconds_picks_a_readable_unit():
     assert _format_seconds(2.5e-3) == "2.500 ms"
     assert _format_seconds(2.5e-6) == "2.500 µs"
     assert _format_seconds(2.5e-9) == "2 ns"
+
+
+def test_current_timings_has_no_exclusive_time_for_calls_that_do_not_nest():
+    import threading
+
+    opened, release = threading.Event(), threading.Event()
+
+    def other():
+        with sp.region("a"):
+            opened.set()
+            release.wait()
+
+    with sp.session(deactivate_file_output=True, verbose=False):
+        thread = threading.Thread(target=other)
+        thread.start()
+        opened.wait()
+        # "b" starts inside "a" and ends after it: one lane, no nesting
+        with sp.region("b"):
+            release.set()
+            thread.join()
+        timings = sp.current_timings()
+        assert timings["a"]["exclusive"] is None and timings["b"]["exclusive"] is None
+        assert timings["b"]["num_calls"] == 1

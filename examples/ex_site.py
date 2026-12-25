@@ -1,6 +1,8 @@
 """
-Astro pages for a catalogue of profiling runs
-=============================================
+Catalogue website
+=================
+
+Astro pages for a catalogue of profiling runs.
 
 ``scope-profiler site`` turns a YAML manifest that lists profiling files into
 the pages and chart data of a catalogue, inside an Astro/Starlight project. The

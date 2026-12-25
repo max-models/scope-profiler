@@ -2,7 +2,7 @@
 title: C and C++
 ---
 
-> **Install for this page:** `pip install scope-profiler` supplies the C/C++
+> **Install for this page:** `uv pip install scope-profiler` supplies the C/C++
 > sources. Building the examples requires a C99 compiler (and a C++11 compiler
 > for the RAII wrapper); no Python extra is required.
 
@@ -83,6 +83,25 @@ boundary — rather than sitting inside or outside it — has no call stack to
 recover, and reading the trace back raises `NestingError`. The timings
 themselves are still recorded and readable; it is the nesting, the flame
 chart and the exclusive times that cannot be derived.
+
+## Starting without sp_init
+
+With `SCOPE_PROFILER_NATIVE_PREFIX` set, the default context starts itself on
+its first use — the first `sp_region*()` call, or the first `SP_PROFILE_SCOPE`
+in C++ — and writes its file when the process exits. A program then needs only
+its regions:
+
+```bash
+SCOPE_PROFILER_NATIVE_PREFIX=profile ./program     # writes profile_rank00000.h5
+```
+
+The rank comes from `SCOPE_PROFILER_NATIVE_RANK`, else from the MPI launcher
+(`OMPI_COMM_WORLD_RANK`, `PMI_RANK`, `PMIX_RANK`, `MV2_COMM_WORLD_RANK`,
+`SLURM_PROCID`), else 0, so `mpirun -n 4` gives four files. An explicit
+`sp_init()` always wins. With `SCOPE_PROFILER_NATIVE_PID` also set, only the
+process with that id starts, so child processes that inherit the environment
+stay off. This is what a Python run sets for the libraries it loads; see
+[Python calling C](#python-calling-c).
 
 ## The API
 
@@ -256,7 +275,14 @@ void solve()
 macro its own lexical scope when two invocations would otherwise be on the
 same source line.
 
-Define `SP_DISABLE_PROFILING` for an uninstrumented build. All four macros then
+Each call site looks its region up once per profiler and keeps the handle in a
+function-local static, so a macro costs the same as an `sp::Scope` on a handle
+however many regions the program has. The name must therefore be the same
+string on every pass: a literal, `__func__`, or a string that outlives the
+call site. For a name built at run time use `SP_PROFILE_SCOPE_DYNAMIC(name)`,
+which looks it up on every pass.
+
+Define `SP_DISABLE_PROFILING` for an uninstrumented build. All the macros then
 expand to no-ops: their arguments are not evaluated, their strings are not
 retained, and no profiler symbol is referenced. The same source can therefore
 remain instrumented without linking scope-profiler:
@@ -332,6 +358,95 @@ target_link_libraries(simulation PRIVATE scope-profiler::cpp)
 The same targets work through `FetchContent_MakeAvailable(scope-profiler)`.
 See `examples/cmake/` for both the installed-package and FetchContent paths.
 
+## Hot loops
+
+A region inside a loop that runs millions of times costs time (one begin/end
+pair is about 35 ns with the cycle counter, see below) and memory (16 bytes
+per call). Four switches turn such regions off, from free to flexible:
+
+| Switch | Scope | Cost when off |
+| --- | --- | --- |
+| Detail level, `SP_PROFILE_SCOPE_L(3, ...)` | compile time, per call site | none: compiled out |
+| Tag, `SP_PROFILE_SCOPE_TAG("pic", ...)` | run time, every region with the tag | ~1 ns, no clock read |
+| `sp_set_region_enabled(region, 0)` | run time, one region | ~1 ns, no clock read |
+| `sp::Pause` / `sp_pause()` | run time, everything inside a block | ~1 ns, no clock read |
+
+A fifth keeps a region on but thins out what it stores:
+`sp_set_region_sampling(region, n)`.
+
+**Detail levels.** A scope of level 1, 2 or 3 is compiled in only when its
+level is at most `SP_PROFILE_LEVEL` (default 1). `SP_PROFILE_SCOPE` and
+`SP_PROFILE_FUNCTION` are level 1. Above the level a scope is compiled out as
+with `SP_DISABLE_PROFILING`:
+
+```cpp
+void deposit(Particles &p)
+{
+    SP_PROFILE_FUNCTION();                      // level 1: always compiled in
+    for (long i = 0; i < p.size(); ++i) {
+        SP_PROFILE_SCOPE_L(3, "deposit.particle");   // only with -DSP_PROFILE_LEVEL=3
+        deposit_one(p, i);
+    }
+}
+```
+
+**Tags.** A region with a tag is opt-in: it records nothing until the tag is
+enabled, with `sp_enable_tag("pic")` or the environment variable
+`SCOPE_PROFILER_ENABLE_TAGS=pic` (comma-separated, `*` for every tag). It is
+the variable the Python API reads for its library regions, so one switch turns
+on Python and C++ regions alike. `sp_disable_tag("pic")` turns them off again,
+also after `*`.
+
+```cpp
+SP_PROFILE_SCOPE_TAG("pic", "deposit.cell");             // C++
+int cell = SP_REGION_TAGGED("deposit.cell", "pic");      // C
+```
+
+**One region.** `sp_set_region_enabled(region, 0)` turns a region off, `1` on
+whatever its tag says, `-1` back to following its tag.
+
+**Pauses.** `sp::Pause` (or `SP_PROFILE_PAUSE()`, which compiles out with
+`SP_DISABLE_PROFILING`) stops every region of the profiler for the rest of the
+block, including the regions of library code the loop calls:
+
+```cpp
+{
+    sp::Pause quiet;
+    for (long i = 0; i < n; ++i) {
+        library_step(i);        // its regions record nothing
+    }
+}
+```
+
+`sp_pause()`/`sp_resume()` (`sp_profiler_pause`/`sp_profiler_resume`) do the
+same in C, and nest. Switching a region off or pausing never breaks the
+pairing of `sp_begin`/`sp_end`: a call opened while on is closed and timed
+normally, and one opened while off records nothing even if it ends later.
+
+**Sampling.** `sp_set_region_sampling(region, n)` keeps the start and end of
+the first call and then one in every `n` as events; `0` keeps none. Every call
+is still timed, so the call count, total, minimum, maximum, mean and spread
+stay exact, while memory drops by a factor `n`. `inspect`, reports and
+`import-native` show the exact statistics; the timeline and the call graph show
+the kept calls, so the time of the others stays in the exclusive time of the
+region around them, and percentiles are not available.
+
+```c
+int hot = sp_region("deposit.particle");
+sp_set_region_sampling(hot, 0);     /* statistics only, no events */
+```
+
+**What the profiler costs.** The first file written measures one begin/end
+pair on the machine and stores it (`profiler_overhead_ns`). `scope-profiler
+inspect` then estimates the profiler's share of the run and flags the regions
+whose calls are shorter than 20 pairs, or whose pairs add more than 1% of the
+wall clock to the regions around them:
+
+```text
+Profiler overhead: 34.0 ns per begin/end pair, 30002 calls, ~0.00102 s per rank (76% of the wall clock)
+  ! deposit.particle: calls of 20 ns average are under 20x the overhead; its 10000 calls add ~0.00034 s to the regions around it
+```
+
 ## Time per unit of work
 
 `sp_work(amount)` reports the work done by the innermost call still open - the
@@ -353,6 +468,17 @@ one counts towards neither the work nor its time. It returns
 `SP_ERR_UNMATCHED_END` when no call is open, and `sp_profiler_work()` is the
 explicit-context form. C++: `sp::work(amount)`. Both output formats carry the
 work, and `import-native` and `finalize(native_traces=...)` keep it.
+
+The amount has no unit. `import-native --work-unit PATTERN=UNIT` gives the work
+of the regions whose names match `PATTERN` (fnmatch) a unit, the same
+`work_unit` the Python API writes, so the native regions read like the Python
+ones in `inspect`, a catalogue and `diff --metric per_work`; repeat it for
+several patterns (the first match wins):
+
+```bash
+scope-profiler import-native traces/ -o profiling_data.h5 \
+    --work-unit 'b4.*=cell' --work-unit 'b6.*=marker'
+```
 
 ## Reset, statistics and flushing
 
@@ -389,6 +515,41 @@ if (sp_profiler_last_error(p) != SP_OK) {
 `sp_profiler_flush()` write (or wrote), so callers do not need to reconstruct
 `<prefix>_rank<NNNNN>.h5` — or `.spt` — themselves.
 
+## Threads
+
+Regions can be recorded from any number of threads at once: pthreads,
+`std::thread`, OpenMP. Each thread records into its own lane, so `sp_begin`
+and `sp_end` take no lock and cost the same as on one thread; registering a
+region (`sp_region`, or the first pass through a C++ scope macro) takes a
+mutex. Link with `-pthread`.
+
+```c
+sp_init("profile", rank);
+int solve = sp_region("solve");
+#pragma omp parallel for
+for (int cell = 0; cell < n_cells; ++cell) {
+    sp_begin(solve);
+    update(cell);
+    sp_end(solve);
+}
+sp_finalize();
+```
+
+The output carries the thread of every call and a thread table: the name
+(`main` for the process's main thread, `thread N` for the others, or what
+`sp_set_thread_name("solver")` set), the thread's ids, when it started and
+ended, and its CPU time. After the import, `results.threads[rank]` lists them
+and each region's `thread_ids` say which thread ran each call, so per-thread
+load imbalance inside a parallel loop shows up per region; the call graph is
+built per thread. `sp_thread_index()` gives the calling thread's row.
+
+A call is entered and left on the same thread; an `sp_scope` token refuses to be
+ended from another thread (`SP_ERR_UNMATCHED_END`). Pauses (`sp_pause`,
+`sp::Pause`) are per thread. Region switches, tags and sampling rates are
+shared: set them, and call `sp_reset`, `sp_flush` and `sp_finalize`, while no
+other thread is recording. A thread that exits keeps its calls; at most
+`SP_MAX_THREADS` (1024) threads per profiler are recorded.
+
 ## Output format
 
 `sp_finalize()` writes one file per rank, in one of two formats.
@@ -408,7 +569,7 @@ library a dependency. Define `SP_USE_HDF5` and link `libhdf5`:
 
 ```bash
 cc -std=c99 -O2 -DSP_USE_HDF5 -c scope_profiler.c $(pkg-config --cflags hdf5)
-cc -O2 main.o scope_profiler.o $(pkg-config --libs hdf5) -o simulation
+cc -O2 -pthread main.o scope_profiler.o $(pkg-config --libs hdf5) -o simulation
 ```
 
 or, under CMake, `-DSCOPE_PROFILER_ENABLE_HDF5=ON`, which puts the definition
@@ -472,6 +633,40 @@ import does not fold a previous result back into the next one.
 With one rank there is nothing to merge: an HDF5 build's output file is the
 profile, and `import-native` is only worth running to rename it.
 
+### One file at finalize
+
+In C++ with an HDF5 build, `sp::mpi::finalize()` from `scope_profiler_mpi.hpp`
+replaces `sp_finalize()` and the merge step: every rank packs its regions, rank
+0 gathers them and writes one profile, `<prefix>.h5`, in the layout of a Python
+MPI run. Together with [Starting without sp_init](#starting-without-sp_init)
+the program holds only its regions and this one call:
+
+```cpp
+#include "scope_profiler_mpi.hpp"
+
+int main(int argc, char **argv)
+{
+    MPI_Init(&argc, &argv);
+    // ... SP_PROFILE_SCOPE("step") wherever it is needed ...
+    sp::mpi::finalize();          // collective: writes profile.h5 on rank 0
+    MPI_Finalize();
+}
+```
+
+```bash
+SCOPE_PROFILER_NATIVE_PREFIX=profile mpirun -n 128 ./simulation
+scope-profiler plot default profile.h5 -o figures
+```
+
+It is collective, and returns the same status on every rank. Where it cannot
+merge — a build without HDF5, or a rank whose profiler is not running or was
+set to the trace format — every rank writes its own file as `sp_finalize()`
+does, for `import-native` afterwards. The packed profiles of all ranks
+together must stay below 2 GiB (MPI's int counts); a larger run is refused
+with a message rather than truncated. Line samples stay per rank. In C, the
+two halves are `sp_profiler_finalize_to_buffer()` and
+`sp_write_merged_profile()`, for a gather of your own.
+
 ## Python calling C
 
 The case this is really for. Compile the kernels and the profiler into one
@@ -487,28 +682,34 @@ cc -std=c99 -O2 -fPIC -shared kernels.c $(python -c \
 
 ```python
 import ctypes
-from scope_profiler import ProfileManager
+import scope_profiler as sp
 
 kernels = ctypes.CDLL("./libkernels.so")
 kernels.kernels_jacobi_solve.argtypes = [ctypes.c_int, ctypes.c_int]
 kernels.kernels_jacobi_solve.restype = ctypes.c_double  # see the trap below
 
-ProfileManager.setup(file_path="profiling_data.h5")
-kernels.kernels_start_profiling(b"trace", 0)
-
-for step in range(nsteps):
-    with ProfileManager.region("python:step"):
-        kernels.kernels_jacobi_solve(n, sweeps)  # records its own regions
-
-kernels.kernels_stop_profiling()  # writes the C output
-ProfileManager.finalize(native_traces=".")  # ...and folds it in
+with sp.session(file_path="profiling_data.h5"):
+    for step in range(nsteps):
+        with sp.region("python:step"):
+            kernels.kernels_jacobi_solve(n, sweeps)  # records its own regions
 ```
 
-**One file comes out**, `profiling_data.h5`, holding both languages — there is
-no merge step here, and none of this changes with the C side's
-[output format](#output-format): `native_traces=` reads whichever of the two
-it wrote. The C side's own file (`trace_rank00000.h5` or `.spt`) is an
-intermediate, left beside the result.
+**One file comes out**, `profiling_data.h5`, holding both languages. The C
+code holds only its regions: no `sp_init()`, no `sp_finalize()`, no
+`native_traces=` and no `scope-profiler import-native`. The same holds for
+`scope-profiler run app.py`, for a C++ extension module (pybind11, nanobind,
+Cython) built with the header-only backend, and for several libraries in one
+process, each with its own copy of the profiler.
+
+How it works: `setup()` sets `SCOPE_PROFILER_NATIVE_PREFIX` (see
+[Starting without sp_init](#starting-without-sp_init)) to a private temporary
+folder, so the default context of every library starts on its first region.
+`finalize()` finds the loaded libraries that export `sp_handoff()` —
+`/proc/self/maps` on Linux, the dyld image list on macOS — and calls it in
+each: the library writes its file, in whichever [output format](#output-format)
+it was built for, and Python folds it in and removes the folder. Every
+`finalize()` collects what was recorded since the last one.
+`native_regions=False` in `setup()` turns this off.
 
 Because both APIs read the same clock, the C regions nest inside the Python
 region that called them and `call_stack()` sees a single tree:
@@ -521,13 +722,20 @@ region that called them and `call_stack()` sees a single tree:
       c:residual                      0.040 ms   [c]
 ```
 
-Two rules:
+**Give the two sides distinct region names.** A name recorded by both raises,
+rather than silently double-counting a wrapper and the region inside it. A
+`python:` / `c:` prefix is the simplest convention.
 
-- **Call the C `sp_finalize()` first.** Its output file has to exist by the
-  time `finalize()` reads it.
-- **Give the two sides distinct region names.** A name recorded by both raises,
-  rather than silently double-counting a wrapper and the region inside it. A
-  `python:` / `c:` prefix is the simplest convention.
+A library that calls `sp_init()` itself keeps doing so: an explicit context is
+never replaced, and `sp_handoff()` leaves it alone. Write its output with
+`sp_finalize()` before `finalize()`, and pass the folder as `native_traces=`:
+
+```python
+kernels.kernels_start_profiling(b"trace", 0)  # sp_init("trace", 0)
+...
+kernels.kernels_stop_profiling()  # sp_finalize()
+sp.finalize(native_traces=".")
+```
 
 ### One ctypes trap
 
@@ -548,17 +756,28 @@ The macOS case is worth knowing about if you ever vendor this file: defining
 implementation therefore defines `_DARWIN_C_SOURCE` on Apple platforms and
 `_POSIX_C_SOURCE` elsewhere — for opposite reasons on each.
 
+Regions themselves are timed with the CPU's cycle counter where it ticks at a
+constant rate (x86-64 with an invariant TSC, AArch64): it is read in a few
+nanoseconds instead of the ~20 ns `clock_gettime()` takes. The ticks are
+converted to that same OS clock when the file is written, against a line
+through two clock readings at least 10 ms apart, so the regions stay on
+Python's timeline. `sp_uses_cycle_counter()` reports which clock is in use;
+`SCOPE_PROFILER_NATIVE_CLOCK=os` (or compiling with `SP_NO_TSC`) keeps the OS
+clock. `sp_now_ns()` always reads the OS clock.
+
 ## The trace format
 
 This is the `.spt` fallback format; a build with HDF5 writes the schema
 described in [HDF5 output & post-processing from Python](/scope-profiler/guide/hdf5-and-python-api/) instead. Compatible with the Fortran
 API's; see [Profiling Fortran code](/scope-profiler/guide/fortran/) for the shared layout.
-16 bytes per recorded call, the same as the Python side. The C and Fortran
-APIs write format version 3: version 2 added an optional source file and line
-per region (empty when a region was registered with `sp_region()` rather than
-`sp_region_at()`), version 3 the work of each call (`sp_work()`), 8 more bytes
-per call for the regions that report it. Version-1 traces have no source
-fields. Every version remains readable from the same trace directory, so a
+20 bytes per recorded call. The C and Fortran APIs write format version 5:
+version 2 added an optional source
+file and line per region (empty when a region was registered with
+`sp_region()` rather than `sp_region_at()`), version 3 the work of each call
+(`sp_work()`), 8 more bytes per call for the regions that report it, version 4
+each region's tag and exact statistics (96 bytes per region, so a sampled
+region reports every call) and the profiler's cost per begin/end pair, version
+5 the thread table and the thread of each call (4 bytes per call). Version-1 traces have no source fields. Every version remains readable from the same trace directory, so a
 mixed C/Fortran run still merges into one profile.
 
 ## Line-level sampling
@@ -594,8 +813,8 @@ and the timer's effective rate can be below the one requested (macOS delivers
 fewer ticks than asked for), which is why shares are shown rather than
 seconds. With optimisation, inlined and reordered code can make lines look
 surprising; `-O0 -g` gives the most literal picture.
-Only one thread per process is sampled, and time outside every region is not
-recorded. Available on Linux and macOS (x86-64 and arm64); with
+Every thread is sampled, each sample going to the interrupted thread's
+innermost region; time outside every region is not recorded. Available on Linux and macOS (x86-64 and arm64); with
 `SP_NO_SAMPLING` defined, or elsewhere, `sp_start_sampling()` returns
 `SP_ERR_UNSUPPORTED`.
 
@@ -603,9 +822,9 @@ recorded. Available on Linux and macOS (x86-64 and arm64); with
 
 - **No line-level profiling.** Regions are timed as a whole; see
   [Line-by-line profiling](/scope-profiler/guide/line-profiler/) for how to get line-level detail for native code.
-- **Not thread safe.** A region must be entered and left by the same thread.
-  OpenMP threads inside a region are fine — wrap the whole parallel construct
-  in one `sp_begin`/`sp_end` from the master thread.
+- **One thread per call.** A call must be entered and left by the same
+  thread, and the switches (region enable, tags, sampling) and
+  `sp_reset`/`sp_flush`/`sp_finalize` must not race with recording threads.
 - **Counter storage is owned by LIKWID.** Native C++ scopes write the ordinary
   timing output and LIKWID writes its marker output; neither native format
   carries counters.

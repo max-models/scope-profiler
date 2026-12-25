@@ -528,9 +528,74 @@ def _catalogue(argv):
     return 0
 
 
+def _site_init(argv):
+    """Handle ``scope-profiler site init``: scaffold a code's Profiling section."""
+    from scope_profiler.site_init import DEFAULT_RESULTS_URL, init_section
+
+    parser = argparse.ArgumentParser(
+        prog="scope-profiler site init",
+        description=(
+            "Write the files of a code's Profiling section into its repository: "
+            "profiling/profiling.yaml, profiling/fetch_data.sh, an example case "
+            "(a script and its jobs case file), the generated directories in "
+            "docs/.gitignore and a Makefile target. Existing files are left "
+            "alone; what cannot be edited safely is printed as snippets."
+        ),
+    )
+    parser.add_argument(
+        "root", nargs="?", default=".", help="the code's repository (default: .)"
+    )
+    parser.add_argument(
+        "--code",
+        help="the code's name: its folder of the results repository and its "
+        "region tag (default: the repository's directory name)",
+    )
+    parser.add_argument(
+        "--section", default="profiling", help="the docs section (default: profiling)"
+    )
+    parser.add_argument(
+        "--base", help="the docs site's base path (default: '/' plus the code)"
+    )
+    parser.add_argument(
+        "--results-url",
+        default=DEFAULT_RESULTS_URL,
+        help=f"the results repository (default: {DEFAULT_RESULTS_URL})",
+    )
+    parser.add_argument(
+        "--case", default="example", help="the example case's label (default: example)"
+    )
+    parser.add_argument(
+        "--docs", default="docs", help="the Astro project of the docs (default: docs)"
+    )
+    args = parser.parse_args(argv)
+    try:
+        result = init_section(
+            args.root,
+            code=args.code,
+            section=args.section,
+            base=args.base,
+            results_url=args.results_url,
+            case=args.case,
+            docs=args.docs,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    for path in result.written:
+        print(f"wrote   {path}")
+    for path in result.skipped:
+        print(f"kept    {path} (exists)")
+    for where, text in result.snippets:
+        print(f"\nAdd to {where}:\n")
+        print("    " + text.replace("\n", "\n    "))
+    return 0
+
+
 def _site(argv):
     """Handle ``scope-profiler site``: Astro pages for a catalogue of runs."""
     from scope_profiler.astro_site import SiteError, build_site, load_manifest
+
+    if argv and argv[0] == "init":
+        return _site_init(argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="scope-profiler site",
@@ -581,6 +646,11 @@ def _site(argv):
     try:
         manifest = load_manifest(args.manifest)
         if args.check:
+            from scope_profiler.astro_site import _awaiting_note
+
+            for case in manifest.cases:
+                if case.awaiting is not None:
+                    print(f"warning: {_awaiting_note(case)}", file=sys.stderr)
             runs = sum(len(case.runs) for case in manifest.cases)
             print(f"{args.manifest}: {len(manifest.cases)} case(s), {runs} run(s), ok")
             return 0
@@ -709,7 +779,9 @@ def _import_fortran(argv):
     from scope_profiler.native_trace import (
         HDF5_SUFFIX,
         TRACE_SUFFIX,
+        apply_work_units,
         convert_traces,
+        parse_work_units,
     )
 
     parser = argparse.ArgumentParser(
@@ -746,24 +818,41 @@ def _import_fortran(argv):
         "whose Python side was profiled separately; region names must not clash",
     )
     parser.add_argument(
+        "--work-unit",
+        metavar="PATTERN=UNIT",
+        action="append",
+        default=[],
+        help="the unit of the work sp_work() reported in the regions whose names "
+        "match PATTERN (fnmatch), e.g. 'b4.*=cell'; repeatable, the first match wins",
+    )
+    parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
         help="do not print the summary table",
     )
     args = parser.parse_args(argv)
+    try:
+        work_units = parse_work_units(args.work_unit)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.merge is None:
-        path = convert_traces(args.inputs, args.output, label=args.label)
+        path = convert_traces(
+            args.inputs, args.output, label=args.label, work_units=work_units
+        )
     else:
         from scope_profiler.h5reader import read_h5
         from scope_profiler.native_trace import load_traces, write_results
         from scope_profiler.results import merge_results
 
+        native = load_traces(args.inputs)
+        # Only the imported regions: the merged profile's own keep their units.
+        apply_work_units(native, work_units)
         path = write_results(
             merge_results(
                 read_h5(args.merge),
-                load_traces(args.inputs),
+                native,
                 label=args.label,
                 file_path=args.output,
             ),
@@ -992,7 +1081,8 @@ def main(argv=None):
     subparsers.add_parser(
         "site",
         add_help=False,
-        help="Write Astro pages for a catalogue of profiling runs "
+        help="Write Astro pages for a catalogue of profiling runs, or scaffold "
+        "a code's Profiling section with `site init` "
         "(see `scope-profiler site --help`)",
     )
     subparsers.add_parser(

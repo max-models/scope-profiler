@@ -49,8 +49,9 @@ def test_multiple_sessions_can_overlap(tmp_path):
     }
     assert first_results.label == "first"
     assert second_results.label == "second"
-    assert first.get_config().file_path == str(first_path)
-    assert second.get_config().file_path == str(second_path)
+    # Each session's end resets only its own manager.
+    assert not first.is_active()
+    assert not second.is_active()
 
 
 def test_instance_is_isolated_from_class_level_default_manager(tmp_path):

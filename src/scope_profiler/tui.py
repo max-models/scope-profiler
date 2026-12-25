@@ -360,6 +360,11 @@ def _line_table(
     )
 
 
+def _counter_rows(labels, values) -> list[tuple]:
+    """One row per counter: its label and its value on every CPU."""
+    return [(label, *row) for label, row in zip(labels, values.tolist())]
+
+
 def node_detail_text(node: BrowserNode) -> str:
     """Return a plain-text detail view for a selected navigation node."""
     kind = node.kind
@@ -700,7 +705,7 @@ def node_detail_text(node: BrowserNode) -> str:
             lines.append(
                 _line_table(
                     ("Event", *[f"CPU {cpu}" for cpu in counters.cpus]),
-                    zip(counters.event_labels, *counters.events.tolist()),
+                    _counter_rows(counters.event_labels, counters.events),
                 ),
             )
         if counters.metric_names:
@@ -708,7 +713,7 @@ def node_detail_text(node: BrowserNode) -> str:
             lines.append(
                 _line_table(
                     ("Metric", *[f"CPU {cpu}" for cpu in counters.cpus]),
-                    zip(counters.metric_names, *counters.metrics.tolist()),
+                    _counter_rows(counters.metric_names, counters.metrics),
                 ),
             )
         return "\n".join(lines)
@@ -1009,7 +1014,7 @@ def _build_textual_app_class():
     except ImportError as exc:
         raise RuntimeError(
             "The interactive TUI requires Textual. Install it with "
-            "`pip install scope-profiler[tui]` or `pip install textual`.",
+            "`uv pip install 'scope-profiler[tui]'` or `uv pip install textual`.",
         ) from exc
 
     class H5BrowserApp(App):
@@ -1528,7 +1533,7 @@ def _build_textual_app_class():
                 self.set_timer(1.0, lambda: webbrowser.open(url))
             except FileNotFoundError:
                 self.notify(
-                    "Snakeviz is not installed. Install it with `pip install snakeviz`.",
+                    "Snakeviz is not installed. Install it with `uv pip install snakeviz`.",
                     severity="error",
                     timeout=8,
                 )

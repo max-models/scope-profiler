@@ -36,6 +36,7 @@ METRICS = (
     "p95",
     "p99",
     "imbalance",
+    "call_spread",
     "calls",
     "per_work",
 )
@@ -47,6 +48,7 @@ _SUMMARY_METRICS = {
     "min",
     "max",
     "imbalance",
+    "call_spread",
     "calls",
 }
 SORT_KEYS = ("delta", "pct", "name")
@@ -62,6 +64,7 @@ _METRIC_LABELS = {
     "p95": "p95 [s]",
     "p99": "p99 [s]",
     "imbalance": "imbalance [%]",
+    "call_spread": "call spread [%]",
     "calls": "calls",
     "per_work": "time/work [s]",
 }

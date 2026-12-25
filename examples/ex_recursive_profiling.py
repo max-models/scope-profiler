@@ -1,6 +1,6 @@
 """
-Recursive function-call profiling with scope-profiler
-=====================================================
+Recursive profiling
+===================
 
 This example enables recursive profiling so one decorated entrypoint can
 capture nested Python function calls automatically.

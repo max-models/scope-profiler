@@ -31,14 +31,14 @@ the interactive pages always use the checkout's package. Refresh the figures wit
 
 The configuration (`defineDocs` in `docs/astro.config.mjs`), the look, the header, the notebook
 tool and the build workflow come from the shared
-[starlight-theme](https://github.com/max-models/starlight-theme) of the max-models projects;
+[maxpages](https://github.com/max-models/maxpages) of the max-models projects;
 change them there, and update the version in `docs/package.json` and
 `.github/workflows/docs.yml` to pick up a new release.
 
 ## Requirements
 
 - Node 22 or newer.
-- The package installed with the `docs` extra: `pip install -e ".[docs]"`.
+- The package installed with the `docs` extra: `uv pip install -e ".[docs]"`.
 - An MPI implementation (`mpiexec`) for the MPI examples of the generated output.
 
 ## Commands

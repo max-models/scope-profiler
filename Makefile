@@ -5,7 +5,7 @@
 #   make version VERSION=x.y.z   Set the release version everywhere.
 #   make check-version           Verify every file agrees on it.
 #
-# The documentation site uses @max-models/starlight-theme (docs/node_modules): the notebook
+# The documentation site uses @max-models/maxpages (docs/node_modules): the notebook
 # tool runs notebooks/**/*.ipynb (the example notebooks and the guides), docs/generate_docs_outputs.py the command output the pages import.
 PYTHON ?= .venv/bin/python
 DOCS_ENV = DOCS_PYTHON=$(abspath $(PYTHON))
@@ -42,7 +42,7 @@ check-version:  ## verify every file agrees on the version
 	@python3 tools/set_version.py --check
 
 docs-install:  ## Python docs extra and the npm packages
-	$(PYTHON) -m pip install -e ".[docs]"
+	uv pip install --python $(PYTHON) -e ".[docs]"
 	cd docs && npm ci
 
 docs-notebooks:  ## execute the changed notebooks and convert all of them (FORCE=1 reruns all)

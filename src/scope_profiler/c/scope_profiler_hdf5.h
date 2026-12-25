@@ -23,23 +23,36 @@
  *         exclusive_totals    int64    -1: "not computed", as for an import
  *         source_files        vlen str "" where unknown
  *         source_texts        vlen str always "" - no source is read here
- *         tags                vlen str always "[]" - the C API has no tags
+ *         tags                vlen str JSON list: the region's tag, or "[]"
  *         summary_statistics  compound fixed-size stats, for summary readers
+ *         call_counts         uint64   completed calls; only written when a
+ *                                      region kept fewer events than calls
+ *                                      (sp_profiler_set_region_sampling()),
+ *                                      and then its summary row holds the
+ *                                      exact statistics of every call
  *     /events/                [N] every event of every region, back to back
  *         start_times         int64    nanoseconds
  *         end_times           int64    nanoseconds
+ *         thread_ids          int64    row of thread_table that made the call
+ *     /thread_table/          [T] one row per thread, as h5writer writes it
+ *         ranks, index, ident, native_id, daemon (always 0), name,
+ *         start_ns, end_ns, cpu_ns   times relative to start_time_ns, -1
+ *                                    where unknown
  *
- * The optional per-call columns of that schema (call_ids, parent_ids,
- * gpu_durations, the thread/task lanes) are *absent*, which is how the reader
- * is told this run did not record them - it then reconstructs the nesting
- * from the timestamps. Writing them filled with a "missing" value instead
- * would be read as data: every call would share one id and the call graph
- * would collapse to a single node.
+ * The other optional per-call columns of that schema (call_ids, parent_ids,
+ * gpu_durations, task lanes) are *absent*, which is how the reader is told
+ * this run did not record them - it then reconstructs the nesting from the
+ * timestamps, thread by thread. Writing them filled with a "missing" value
+ * instead would be read as data: every call would share one id and the call
+ * graph would collapse to a single node.
  *
- * A rank writes its own file, exactly as it writes its own .spt. Merging the
- * ranks of an MPI run stays a post-processing step
- * (`scope-profiler import-native rank*.h5 -o profile.h5`), so nothing here
- * needs MPI or a parallel HDF5 build.
+ * The writer takes "parts", one per rank: sp_finalize() writes a file of
+ * one part, "<prefix>_rank<NNNNN>.h5"; sp_write_merged_profile() writes the
+ * parts every rank packed (sp_profiler_finalize_to_buffer()) and rank 0
+ * gathered (sp::mpi::finalize() in scope_profiler_mpi.hpp) as one multi-rank
+ * file - region names unified, one rank_region_index row per (rank, region),
+ * thread_table rows carrying their rank, and mpi_size in the metadata.
+ * Nothing here needs MPI or a parallel HDF5 build.
  *
  * The file is published atomically: it is built at a sibling temporary path
  * and rename()d over the destination only once it has closed cleanly, so an
@@ -313,7 +326,13 @@ static void sp_h5_timestamp(char *buffer, size_t size)
 /* The /metadata group. Only what a C process actually knows: the reader
  * treats a missing key as unmeasured, and merging ranks later fills in what
  * a Python side recorded. */
-static int sp_h5_write_metadata(sp_h5_context *context, int rank, int64_t start_time_ns, const char *label)
+static int sp_h5_write_metadata(
+    sp_h5_context *context,
+    int rank,
+    int mpi_size,
+    int64_t start_time_ns,
+    const char *label,
+    double overhead_ns)
 {
     hid_t group = H5Gcreate2(context->file, "metadata", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     char hostname[256];
@@ -335,7 +354,17 @@ static int sp_h5_write_metadata(sp_h5_context *context, int rank, int64_t start_
     failed |= sp_h5_string_attribute(group, context->string_type, "source", "native");
     failed |= sp_h5_string_attribute(group, context->string_type, "source_language", "c");
     failed |= sp_h5_int_attribute(group, "trace_format_version", SP_FORMAT_VERSION);
-    failed |= sp_h5_int_attribute(group, "mpi_rank", rank);
+    failed |= sp_h5_string_attribute(
+        group, context->string_type, "native_clock", sp_uses_cycle_counter() ? "cycle_counter" : "os");
+    if (overhead_ns >= 0.0) {
+        failed |= sp_h5_scalar_attribute(group, "profiler_overhead_ns", H5T_NATIVE_DOUBLE, &overhead_ns);
+    }
+    if (rank >= 0) {
+        failed |= sp_h5_int_attribute(group, "mpi_rank", rank);
+    }
+    if (mpi_size > 0) {
+        failed |= sp_h5_int_attribute(group, "mpi_size", mpi_size);
+    }
     failed |= sp_h5_string_attribute(group, context->string_type, "hostname", hostname);
     failed |= sp_h5_string_attribute(group, context->string_type, "timestamp", timestamp);
     if (label != NULL) {
@@ -349,29 +378,55 @@ static int sp_h5_write_metadata(sp_h5_context *context, int rank, int64_t start_
     return failed;
 }
 
-/* Write one rank's schema-2 profile. `regions`/`counts` describe only the
- * regions with at least one completed call, in id order. */
+/* A JSON list holding `tag` (or nothing), for the tags column. Returns a
+ * malloc()ed string, or NULL if out of memory. */
+static char *sp_h5_tag_json(const char *tag)
+{
+    size_t length = tag != NULL ? strlen(tag) : 0;
+    char *json = (char *)malloc(2 * length + 5);
+    size_t out = 0;
+    size_t i;
+
+    if (json == NULL) {
+        return NULL;
+    }
+    json[out++] = '[';
+    if (tag != NULL) {
+        json[out++] = '"';
+        for (i = 0; i < length; ++i) {
+            if (tag[i] == '"' || tag[i] == '\\') {
+                json[out++] = '\\';
+            }
+            json[out++] = tag[i];
+        }
+        json[out++] = '"';
+    }
+    json[out++] = ']';
+    json[out] = '\0';
+    return json;
+}
+
 /* The event_metadata cell of one region: a JSON list with one object per
  * call, {"work": x} for a call that reported work and {} otherwise, or "[]"
  * when no call did. Returns a malloc'd string, or NULL when out of memory. */
-static char *sp_h5_work_metadata(const sp_region_t *region, int64_t count)
+static char *sp_h5_work_metadata(const sp_part_region *region)
 {
     char *text;
     size_t used = 0;
     size_t size;
     int64_t i;
 
-    if (region->work == NULL || count == 0) {
+    if (region->work == NULL || region->count == 0) {
         return strdup("[]");
     }
     /* Enough for ", {\"work\": " + a %.17g double + "}" per call. */
-    size = (size_t)count * 48 + 3;
+    size = (size_t)region->count * 48 + 3;
     text = (char *)malloc(size);
     if (text == NULL) {
         return NULL;
     }
     text[used++] = '[';
-    for (i = 0; i < count; ++i) {
+    for (i = 0; i < region->count; ++i) {
         if (i > 0) {
             text[used++] = ',';
             text[used++] = ' ';
@@ -388,52 +443,188 @@ static char *sp_h5_work_metadata(const sp_region_t *region, int64_t count)
     return text;
 }
 
+/* The thread_table group, the counterpart of h5writer.write_lane_tables():
+ * one row per thread of every part, its timestamps relative to `origin` like
+ * the Python writer's (UNKNOWN, -1, left alone). The index column is the
+ * thread's row within its own rank, which is what thread_ids refer to. */
+static int sp_h5_write_thread_table(
+    sp_h5_context *context,
+    const sp_part *parts,
+    int n_parts,
+    int64_t origin)
+{
+    hsize_t rows = 0;
+    size_t n;
+    hid_t group;
+    uint32_t *ranks;
+    int64_t *columns[6];
+    int8_t *daemon;
+    const char **names;
+    int failed = 0;
+    size_t row;
+    int p;
+    int c;
+    int t;
+
+    for (p = 0; p < n_parts; ++p) {
+        rows += (hsize_t)parts[p].n_threads;
+    }
+    n = rows > 0 ? (size_t)rows : 1;
+    ranks = (uint32_t *)malloc(n * sizeof(uint32_t));
+    daemon = (int8_t *)calloc(n, sizeof(int8_t));
+    names = (const char **)malloc(n * sizeof(char *));
+    for (c = 0; c < 6; ++c) {
+        columns[c] = (int64_t *)malloc(n * sizeof(int64_t));
+    }
+    failed = ranks == NULL || daemon == NULL || names == NULL;
+    for (c = 0; c < 6; ++c) {
+        failed |= columns[c] == NULL;
+    }
+    if (failed) {
+        goto done;
+    }
+    row = 0;
+    for (p = 0; p < n_parts; ++p) {
+        for (t = 0; t < parts[p].n_threads; ++t, ++row) {
+            const sp_part_thread *thread = &parts[p].threads[t];
+
+            ranks[row] = (uint32_t)parts[p].rank;
+            names[row] = thread->name;
+            columns[0][row] = t;
+            columns[1][row] = thread->ident;
+            columns[2][row] = thread->native_id;
+            columns[3][row] = thread->start_ns - origin;
+            columns[4][row] = thread->end_ns < 0 ? -1 : thread->end_ns - origin;
+            columns[5][row] = thread->cpu_ns;
+        }
+    }
+    group = H5Gcreate2(context->file, "thread_table", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (group < 0) {
+        failed = 1;
+        goto done;
+    }
+    failed |= sp_h5_write_dataset(group, "ranks", H5T_NATIVE_UINT32, rows, ranks);
+    failed |= sp_h5_write_dataset(group, "name", context->string_type, rows, names);
+    failed |= sp_h5_write_dataset(group, "daemon", H5T_NATIVE_INT8, rows, daemon);
+    failed |= sp_h5_write_dataset(group, "index", H5T_NATIVE_INT64, rows, columns[0]);
+    failed |= sp_h5_write_dataset(group, "ident", H5T_NATIVE_INT64, rows, columns[1]);
+    failed |= sp_h5_write_dataset(group, "native_id", H5T_NATIVE_INT64, rows, columns[2]);
+    failed |= sp_h5_write_dataset(group, "start_ns", H5T_NATIVE_INT64, rows, columns[3]);
+    failed |= sp_h5_write_dataset(group, "end_ns", H5T_NATIVE_INT64, rows, columns[4]);
+    failed |= sp_h5_write_dataset(group, "cpu_ns", H5T_NATIVE_INT64, rows, columns[5]);
+    H5Gclose(group);
+done:
+    free(ranks);
+    free(daemon);
+    free(names);
+    for (c = 0; c < 6; ++c) {
+        free(columns[c]);
+    }
+    return failed;
+}
+
+/* Write a schema-2 profile of one or more ranks' parts. Every region name
+ * gets one id in region_table, in order of first appearance, and every
+ * (rank, region) pair one row of rank_region_index, each owning a slice of
+ * the event columns. `mpi_size` is written for a merged run (more than one
+ * part), and the rank as mpi_rank for a single one. 0 on success; *no_memory
+ * is set when that was the cause of a failure. */
 static int sp_h5_write_profile(
     sp_h5_context *context,
-    sp_profiler *profiler,
-    sp_region_t **regions,
-    const int64_t *counts,
-    int num_regions,
-    const char *label)
+    const sp_part *parts,
+    int n_parts,
+    int mpi_size,
+    const char *label,
+    int *no_memory)
 {
+    char **tags = NULL;
+    char **cells = NULL;
+    int sampled = 0;
     hid_t index_group = -1;
     hid_t table_group = -1;
     hid_t events_group = -1;
     const char **strings = NULL;
+    const sp_part_region **row_region = NULL;
+    uint32_t *row_rank = NULL;
+    uint32_t *row_id = NULL;
+    const char **names = NULL;
+    int n_names = 0;
     uint32_t *uint32_column = NULL;
     uint64_t *uint64_column = NULL;
     int64_t *int64_column = NULL;
     sp_h5_summary *summaries = NULL;
-    hsize_t rows = (hsize_t)num_regions;
+    hsize_t rows = 0;
+    size_t n;
     hsize_t total_events = 0;
     int64_t start_time_ns = -1;
     int failed = 0;
-    int i;
+    size_t i;
+    int p;
+    int r;
 
-    for (i = 0; i < num_regions; ++i) {
-        total_events += (hsize_t)counts[i];
-        if (counts[i] > 0 && (start_time_ns < 0 || regions[i]->start_times[0] < start_time_ns)) {
-            start_time_ns = regions[i]->start_times[0];
-        }
+    *no_memory = 0;
+    for (p = 0; p < n_parts; ++p) {
+        rows += (hsize_t)parts[p].n_regions;
     }
+    n = rows > 0 ? (size_t)rows : 1;
 
     /* One allocation per column shape, reused across the columns of that
      * shape: a row count and an event count, never a copy of the whole file. */
-    strings = (const char **)malloc((rows > 0 ? (size_t)rows : 1) * sizeof(*strings));
-    uint32_column = (uint32_t *)malloc((rows > 0 ? (size_t)rows : 1) * sizeof(*uint32_column));
-    uint64_column = (uint64_t *)malloc((rows > 0 ? (size_t)rows : 1) * sizeof(*uint64_column));
-    int64_column = (int64_t *)malloc((rows > 0 ? (size_t)rows : 1) * sizeof(*int64_column));
-    summaries = (sp_h5_summary *)malloc((rows > 0 ? (size_t)rows : 1) * sizeof(*summaries));
-    if (strings == NULL || uint32_column == NULL || uint64_column == NULL ||
-        int64_column == NULL || summaries == NULL) {
-        profiler->last_error = SP_ERR_NO_MEMORY;
+    strings = (const char **)malloc(n * sizeof(*strings));
+    row_region = (const sp_part_region **)malloc(n * sizeof(*row_region));
+    row_rank = (uint32_t *)malloc(n * sizeof(*row_rank));
+    row_id = (uint32_t *)malloc(n * sizeof(*row_id));
+    names = (const char **)malloc(n * sizeof(*names));
+    uint32_column = (uint32_t *)malloc(n * sizeof(*uint32_column));
+    uint64_column = (uint64_t *)malloc(n * sizeof(*uint64_column));
+    int64_column = (int64_t *)malloc(n * sizeof(*int64_column));
+    summaries = (sp_h5_summary *)malloc(n * sizeof(*summaries));
+    tags = (char **)calloc(n, sizeof(*tags));
+    cells = (char **)calloc(n, sizeof(*cells));
+    if (strings == NULL || row_region == NULL || row_rank == NULL || row_id == NULL ||
+        names == NULL || uint32_column == NULL || uint64_column == NULL ||
+        int64_column == NULL || summaries == NULL || tags == NULL || cells == NULL) {
+        *no_memory = 1;
         failed = 1;
         goto cleanup;
     }
 
+    /* The rows, rank by rank, and the union of the region names. A linear
+     * search per row: regions number in the hundreds, not the millions. */
+    i = 0;
+    for (p = 0; p < n_parts; ++p) {
+        for (r = 0; r < parts[p].n_regions; ++r, ++i) {
+            const sp_part_region *region = &parts[p].regions[r];
+            int id;
+
+            row_region[i] = region;
+            row_rank[i] = (uint32_t)parts[p].rank;
+            for (id = 0; id < n_names && strcmp(names[id], region->name) != 0; ++id) {
+            }
+            if (id == n_names) {
+                names[n_names++] = region->name;
+            }
+            row_id[i] = (uint32_t)id;
+            total_events += (hsize_t)region->count;
+            if (region->count > 0 &&
+                (start_time_ns < 0 || region->starts[0] < start_time_ns)) {
+                start_time_ns = region->starts[0];
+            }
+            if (region->stats.calls != region->count) {
+                sampled = 1;
+            }
+        }
+    }
+
     failed |= sp_h5_int_attribute(context->file, "scope_profiler_schema", 2);
     failed |= sp_h5_string_attribute(context->file, context->string_type, "storage_layout", "columnar");
-    failed |= sp_h5_write_metadata(context, profiler->rank_id, start_time_ns, label);
+    failed |= sp_h5_write_metadata(
+        context,
+        n_parts == 1 ? parts[0].rank : -1,
+        n_parts == 1 ? 0 : mpi_size,
+        start_time_ns,
+        label,
+        n_parts > 0 ? parts[0].overhead_ns : -1.0);
     if (failed) {
         goto cleanup;
     }
@@ -444,50 +635,41 @@ static int sp_h5_write_profile(
         failed = 1;
         goto cleanup;
     }
-    for (i = 0; i < num_regions; ++i) {
-        strings[i] = regions[i]->name;
-    }
-    failed |= sp_h5_write_dataset(table_group, "names", context->string_type, rows, strings);
+    failed |= sp_h5_write_dataset(table_group, "names", context->string_type, (hsize_t)n_names, names);
     if (failed) {
         goto cleanup;
     }
 
-    /* rank_region_index: one row per region, all of them this rank's. */
+    /* rank_region_index: one row per (rank, region). */
     index_group = H5Gcreate2(context->file, "rank_region_index", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     if (index_group < 0) {
         failed = 1;
         goto cleanup;
     }
-    for (i = 0; i < num_regions; ++i) {
-        uint32_column[i] = (uint32_t)i;
-    }
-    failed |= sp_h5_write_dataset(index_group, "region_ids", H5T_NATIVE_UINT32, rows, uint32_column);
-    for (i = 0; i < num_regions; ++i) {
-        uint32_column[i] = (uint32_t)profiler->rank_id;
-    }
-    failed |= sp_h5_write_dataset(index_group, "ranks", H5T_NATIVE_UINT32, rows, uint32_column);
+    failed |= sp_h5_write_dataset(index_group, "region_ids", H5T_NATIVE_UINT32, rows, row_id);
+    failed |= sp_h5_write_dataset(index_group, "ranks", H5T_NATIVE_UINT32, rows, row_rank);
 
-    /* Regions are written back to back, so each row owns a consecutive slice
-     * of the event columns. */
+    /* Rows are written back to back, so each owns a consecutive slice of the
+     * event columns. */
     {
         uint64_t offset = 0;
 
-        for (i = 0; i < num_regions; ++i) {
+        for (i = 0; i < rows; ++i) {
             uint64_column[i] = offset;
-            offset += (uint64_t)counts[i];
+            offset += (uint64_t)row_region[i]->count;
         }
     }
     failed |= sp_h5_write_dataset(index_group, "event_offsets", H5T_NATIVE_UINT64, rows, uint64_column);
-    for (i = 0; i < num_regions; ++i) {
-        uint64_column[i] = (uint64_t)counts[i];
+    for (i = 0; i < rows; ++i) {
+        uint64_column[i] = (uint64_t)row_region[i]->count;
     }
     failed |= sp_h5_write_dataset(index_group, "event_counts", H5T_NATIVE_UINT64, rows, uint64_column);
 
-    for (i = 0; i < num_regions; ++i) {
-        int64_column[i] = regions[i]->source_file != NULL ? regions[i]->source_line : -1;
+    for (i = 0; i < rows; ++i) {
+        int64_column[i] = row_region[i]->source_file != NULL ? row_region[i]->source_line : -1;
     }
     failed |= sp_h5_write_dataset(index_group, "source_lines", H5T_NATIVE_INT64, rows, int64_column);
-    for (i = 0; i < num_regions; ++i) {
+    for (i = 0; i < rows; ++i) {
         /* Nesting is not recorded here, so exclusive time is left for the
          * reader to reconstruct from the timestamps, exactly as it does for
          * an imported trace. */
@@ -495,57 +677,74 @@ static int sp_h5_write_profile(
     }
     failed |= sp_h5_write_dataset(index_group, "exclusive_totals", H5T_NATIVE_INT64, rows, int64_column);
 
-    for (i = 0; i < num_regions; ++i) {
-        strings[i] = regions[i]->source_file != NULL ? regions[i]->source_file : "";
+    for (i = 0; i < rows; ++i) {
+        strings[i] = row_region[i]->source_file != NULL ? row_region[i]->source_file : "";
     }
     failed |= sp_h5_write_dataset(index_group, "source_files", context->string_type, rows, strings);
-    for (i = 0; i < num_regions; ++i) {
+    for (i = 0; i < rows; ++i) {
         strings[i] = "";
     }
     failed |= sp_h5_write_dataset(index_group, "source_texts", context->string_type, rows, strings);
-    for (i = 0; i < num_regions; ++i) {
-        strings[i] = "[]";
+    for (i = 0; i < rows; ++i) {
+        tags[i] = sp_h5_tag_json(row_region[i]->tag);
+        if (tags[i] == NULL) {
+            *no_memory = 1;
+            failed = 1;
+            goto cleanup;
+        }
+        strings[i] = tags[i];
     }
     failed |= sp_h5_write_dataset(index_group, "tags", context->string_type, rows, strings);
 
     /* Per-call metadata, as the Python writer stores it: here only the work
      * sp_work() reported. */
-    {
-        char **cells = (char **)calloc(rows > 0 ? (size_t)rows : 1, sizeof(*cells));
-
-        if (cells == NULL) {
-            profiler->last_error = SP_ERR_NO_MEMORY;
+    for (i = 0; i < rows; ++i) {
+        cells[i] = sp_h5_work_metadata(row_region[i]);
+        if (cells[i] == NULL) {
+            *no_memory = 1;
             failed = 1;
             goto cleanup;
         }
-        for (i = 0; i < num_regions && !failed; ++i) {
-            cells[i] = sp_h5_work_metadata(regions[i], counts[i]);
-            if (cells[i] == NULL) {
-                profiler->last_error = SP_ERR_NO_MEMORY;
-                failed = 1;
-            }
-            strings[i] = cells[i];
-        }
-        if (!failed) {
-            failed |= sp_h5_write_dataset(
-                index_group, "event_metadata", context->string_type, rows, strings);
-        }
-        for (i = 0; i < num_regions; ++i) {
-            free(cells[i]);
-        }
-        free(cells);
+        strings[i] = cells[i];
     }
+    failed |= sp_h5_write_dataset(index_group, "event_metadata", context->string_type, rows, strings);
 
-    for (i = 0; i < num_regions; ++i) {
-        sp_h5_summarize(regions[i]->start_times, regions[i]->end_times, counts[i], &summaries[i]);
+    for (i = 0; i < rows; ++i) {
+        const sp_part_region *region = row_region[i];
+        const sp_stats_ns *stats = &region->stats;
+
+        if (stats->calls == region->count) {
+            /* Every call has its event: summarize them exactly as
+             * h5writer._timing_summary() does. */
+            sp_h5_summarize(region->starts, region->ends, region->count, &summaries[i]);
+            continue;
+        }
+        /* Sampled: the events are a subset, the running statistics exact. */
+        memset(&summaries[i], 0, sizeof(summaries[i]));
+        summaries[i].total = stats->total;
+        summaries[i].minimum = stats->minimum;
+        summaries[i].maximum = stats->maximum;
+        summaries[i].first = stats->first;
+        summaries[i].last = stats->last;
+        summaries[i].start_minimum = stats->start_minimum;
+        summaries[i].end_maximum = stats->end_maximum;
+        summaries[i].mean = stats->mean;
+        summaries[i].m2 = stats->m2;
     }
     failed |= sp_h5_write_dataset(
         index_group, "summary_statistics", context->summary_type, rows, summaries);
+    if (sampled) {
+        for (i = 0; i < rows; ++i) {
+            uint64_column[i] = (uint64_t)row_region[i]->stats.calls;
+        }
+        failed |= sp_h5_write_dataset(
+            index_group, "call_counts", H5T_NATIVE_UINT64, rows, uint64_column);
+    }
     if (failed) {
         goto cleanup;
     }
 
-    /* events: every region's timestamps, concatenated in row order. */
+    /* events: every row's timestamps and threads, concatenated in row order. */
     events_group = H5Gcreate2(context->file, "events", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     if (events_group < 0) {
         failed = 1;
@@ -553,27 +752,45 @@ static int sp_h5_write_profile(
     }
     failed |= sp_h5_create_event_column(events_group, "start_times", total_events);
     failed |= sp_h5_create_event_column(events_group, "end_times", total_events);
+    failed |= sp_h5_create_event_column(events_group, "thread_ids", total_events);
     if (failed) {
         goto cleanup;
     }
 
-    /* Only the two columns this API records. Everything else the schema
-     * allows per call - call/parent ids, GPU durations, thread and task
-     * lanes - is left out, which is what tells the reader to derive the
-     * nesting from these timestamps instead of trusting ids that were never
-     * assigned. */
+    /* The columns this API records. Call/parent ids, GPU durations and task
+     * lanes are left out, which tells the reader to derive the nesting from
+     * the timestamps - within each thread - instead of trusting ids that
+     * were never assigned. */
     {
         hsize_t offset = 0;
+        int64_t *threads = NULL;
 
-        for (i = 0; i < num_regions && !failed; ++i) {
-            hsize_t count = (hsize_t)counts[i];
+        for (i = 0; i < rows && !failed; ++i) {
+            const sp_part_region *region = row_region[i];
+            hsize_t count = (hsize_t)region->count;
+            int64_t *bigger;
+            hsize_t e;
 
-            failed |= sp_h5_write_event_slice(
-                events_group, "start_times", offset, count, regions[i]->start_times);
-            failed |= sp_h5_write_event_slice(
-                events_group, "end_times", offset, count, regions[i]->end_times);
+            failed |= sp_h5_write_event_slice(events_group, "start_times", offset, count, region->starts);
+            failed |= sp_h5_write_event_slice(events_group, "end_times", offset, count, region->ends);
+            bigger = (int64_t *)realloc(threads, (size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+            if (bigger == NULL) {
+                *no_memory = 1;
+                failed = 1;
+                break;
+            }
+            threads = bigger;
+            for (e = 0; e < count; ++e) {
+                threads[e] = region->threads[e];
+            }
+            failed |= sp_h5_write_event_slice(events_group, "thread_ids", offset, count, threads);
             offset += count;
         }
+        free(threads);
+    }
+    if (!failed) {
+        failed |= sp_h5_write_thread_table(
+            context, parts, n_parts, start_time_ns >= 0 ? start_time_ns : 0);
     }
 
 cleanup:
@@ -586,7 +803,23 @@ cleanup:
     if (table_group >= 0) {
         H5Gclose(table_group);
     }
+    if (tags != NULL) {
+        for (i = 0; i < rows; ++i) {
+            free(tags[i]);
+        }
+    }
+    if (cells != NULL) {
+        for (i = 0; i < rows; ++i) {
+            free(cells[i]);
+        }
+    }
+    free(tags);
+    free(cells);
     free(strings);
+    free(row_region);
+    free(row_rank);
+    free(row_id);
+    free(names);
     free(uint32_column);
     free(uint64_column);
     free(int64_column);
@@ -608,63 +841,28 @@ static const char *sp_h5_label(const char *prefix)
     return separator != NULL ? (separator[1] != '\0' ? separator + 1 : NULL) : prefix;
 }
 
-/* Write "<prefix>_rank<NNNNN>.h5", the counterpart of write_trace(). Does not
- * modify `profiler`, beyond its cached path and last_error. */
-static int write_hdf5(sp_profiler *profiler)
+/* Write `parts` to `path`, published atomically: built beside the
+ * destination and renamed over it, so a run killed mid-write leaves the
+ * previous profile readable instead of a truncated file. Returns SP_OK,
+ * SP_ERR_NO_MEMORY or SP_ERR_IO, having printed what went wrong. */
+static int sp_h5_publish(
+    const char *path,
+    const sp_part *parts,
+    int n_parts,
+    int mpi_size,
+    const char *label)
 {
     sp_h5_context context;
-    sp_region_t **regions = NULL;
-    int64_t *counts = NULL;
-    const char *path;
-    char *temporary = NULL;
+    char *temporary;
     size_t temporary_size;
-    int num_regions = 0;
+    int no_memory = 0;
     int failed = 0;
-    int i;
 
-    context.file = -1;
-    context.string_type = -1;
-    context.summary_type = -1;
-
-    path = output_path(profiler);
-    if (path == NULL) {
-        fprintf(stderr, "scope_profiler: out of memory writing the profile\n");
-        profiler->last_error = SP_ERR_NO_MEMORY;
-        return 1;
-    }
-
-    if (profiler->n_regions > 0) {
-        regions = (sp_region_t **)malloc((size_t)profiler->n_regions * sizeof(*regions));
-        counts = (int64_t *)malloc((size_t)profiler->n_regions * sizeof(*counts));
-        if (regions == NULL || counts == NULL) {
-            fprintf(stderr, "scope_profiler: out of memory writing the profile\n");
-            profiler->last_error = SP_ERR_NO_MEMORY;
-            free(regions);
-            free(counts);
-            return 1;
-        }
-    }
-    for (i = 0; i < profiler->n_regions; ++i) {
-        int64_t count = written_count(&profiler->regions[i]);
-
-        if (count > 0) {
-            regions[num_regions] = &profiler->regions[i];
-            counts[num_regions] = count;
-            num_regions += 1;
-        }
-    }
-
-    /* Build beside the destination and rename over it, so a run killed
-     * mid-write leaves the previous profile readable instead of a truncated
-     * file. */
     temporary_size = strlen(path) + 32;
     temporary = (char *)malloc(temporary_size);
     if (temporary == NULL) {
         fprintf(stderr, "scope_profiler: out of memory writing %s\n", path);
-        profiler->last_error = SP_ERR_NO_MEMORY;
-        free(regions);
-        free(counts);
-        return 1;
+        return SP_ERR_NO_MEMORY;
     }
     snprintf(temporary, temporary_size, "%s.tmp%d", path, (int)getpid());
 
@@ -675,29 +873,21 @@ static int write_hdf5(sp_profiler *profiler)
                        : H5Fcreate(temporary, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     if (context.file < 0) {
         fprintf(stderr, "scope_profiler: cannot write %s\n", path);
-        profiler->last_error = SP_ERR_IO;
         failed = 1;
     } else {
-        failed = sp_h5_write_profile(
-            &context, profiler, regions, counts, num_regions, sp_h5_label(profiler->output_prefix));
+        failed = sp_h5_write_profile(&context, parts, n_parts, mpi_size, label, &no_memory);
         if (H5Fclose(context.file) < 0) {
             failed = 1;
         }
-        context.file = -1;
     }
-
     if (!failed && rename(temporary, path) != 0) {
         fprintf(stderr, "scope_profiler: cannot publish %s\n", path);
         failed = 1;
     }
     if (failed) {
         remove(temporary);
-        if (profiler->last_error != SP_ERR_NO_MEMORY) {
-            profiler->last_error = SP_ERR_IO;
-        }
         fprintf(stderr, "scope_profiler: failed to write %s\n", path);
     }
-
     if (context.summary_type >= 0) {
         H5Tclose(context.summary_type);
     }
@@ -705,9 +895,66 @@ static int write_hdf5(sp_profiler *profiler)
         H5Tclose(context.string_type);
     }
     free(temporary);
-    free(regions);
-    free(counts);
-    return failed;
+    return !failed ? SP_OK : (no_memory ? SP_ERR_NO_MEMORY : SP_ERR_IO);
+}
+
+/* Write "<prefix>_rank<NNNNN>.h5", the counterpart of write_trace(). Does not
+ * modify `profiler`, beyond its cached path and last error. */
+static int write_hdf5(sp_profiler *profiler)
+{
+    sp_part part;
+    const char *path;
+    int status;
+
+    path = output_path(profiler);
+    if (path == NULL || sp_profiler_part(profiler, &part) != 0) {
+        fprintf(stderr, "scope_profiler: out of memory writing the profile\n");
+        set_error(profiler, SP_ERR_NO_MEMORY);
+        return 1;
+    }
+    status = sp_h5_publish(path, &part, 1, 1, sp_h5_label(profiler->output_prefix));
+    part_free(&part);
+    if (status != SP_OK) {
+        set_error(profiler, (sp_status)status);
+        return 1;
+    }
+    return 0;
+}
+
+SP_IMPL_API int sp_write_merged_profile(
+    const char *path,
+    const char *label,
+    const void *const *buffers,
+    const size_t *sizes,
+    int count)
+{
+    sp_part *parts;
+    int status;
+    int i;
+
+    if (path == NULL || buffers == NULL || sizes == NULL || count <= 0) {
+        return SP_ERR_INACTIVE;
+    }
+    parts = (sp_part *)calloc((size_t)count, sizeof(sp_part));
+    if (parts == NULL) {
+        return SP_ERR_NO_MEMORY;
+    }
+    status = SP_OK;
+    for (i = 0; i < count; ++i) {
+        if (part_from_buffer(buffers[i], sizes[i], &parts[i]) != 0) {
+            fprintf(stderr, "scope_profiler: rank buffer %d is malformed or out of memory\n", i);
+            status = SP_ERR_IO;
+            break;
+        }
+    }
+    if (status == SP_OK) {
+        status = sp_h5_publish(path, parts, count, count, label);
+    }
+    for (i = 0; i < count; ++i) {
+        part_free(&parts[i]);
+    }
+    free(parts);
+    return status;
 }
 
 #endif /* SCOPE_PROFILER_HDF5_H */

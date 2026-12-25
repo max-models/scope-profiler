@@ -230,6 +230,10 @@ def inspect_profile(
 
     payload = _profile_headline(results)
     payload["metadata"] = _metadata_payload(results, full=full_metadata)
+    if results.rank_placement:
+        from scope_profiler.placement import placement_report
+
+        payload["placement"] = placement_report(results.rank_placement)
     payload["regions"] = {
         "sort": sort,
         "returned": len(limited),
@@ -467,7 +471,7 @@ def plot_profile(
         from scope_profiler import plotting_scripts
     except ImportError as exc:
         raise ToolError(
-            "Plotting requires the 'pproc' extra: pip install 'scope-profiler[pproc]'",
+            "Plotting requires the 'pproc' extra: uv pip install 'scope-profiler[pproc]'",
         ) from exc
 
     plot_func = getattr(plotting_scripts, _PLOT_FUNCS[plot_type])
@@ -498,7 +502,7 @@ def plot_profile(
         )
     except ImportError as exc:
         raise ToolError(
-            "Plotting requires the 'pproc' extra: pip install 'scope-profiler[pproc]'",
+            "Plotting requires the 'pproc' extra: uv pip install 'scope-profiler[pproc]'",
         ) from exc
     except ValueError as exc:
         # Bad input the plot itself detected: an x_field a file did not

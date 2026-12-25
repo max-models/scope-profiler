@@ -13,11 +13,11 @@ backend — just a ``.so`` and the standard library.
 
 The pieces:
 
-- ``kernels_start_profiling(prefix, rank)`` starts the C side, and
-  ``kernels_stop_profiling()`` writes its trace. That has to happen **before**
-  the profiling session exits, which reads it.
-- ``session(native_traces=...)`` folds the trace into this run's own output,
-  so one ``profiling_data.h5`` holds everything.
+- Nothing starts or stops the C side. ``setup()`` (here through ``session()``)
+  lets every loaded library carrying the profiler start recording on its first
+  region, and ``finalize()`` collects what each recorded, so one
+  ``profiling_data.h5`` holds everything: no ``sp_init()``, no
+  ``native_traces=``, no ``scope-profiler import-native``.
 - Region names are prefixed ``python:`` and ``c:``. A name recorded by both
   sides is refused rather than silently double-counted.
 
@@ -56,12 +56,6 @@ def load_kernels(path):
         )
 
     kernels = ctypes.CDLL(str(library))
-
-    kernels.kernels_start_profiling.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    kernels.kernels_start_profiling.restype = None
-
-    kernels.kernels_stop_profiling.argtypes = []
-    kernels.kernels_stop_profiling.restype = None
 
     kernels.kernels_jacobi_solve.argtypes = [ctypes.c_int, ctypes.c_int]
     kernels.kernels_jacobi_solve.restype = ctypes.c_double
@@ -120,16 +114,10 @@ def main():
     with ProfileManager.session(
         file_path=str(OUTPUT),
         label="mixed python/c",
-        native_traces=HERE,
         verbose=False,
         return_results=True,
     ) as run:
-        config = ProfileManager.get_config()
-        rank, size = config._rank, config._size
-
-        # Start the C side, telling it which rank it is so the traces of a
-        # parallel run do not collide.
-        kernels.kernels_start_profiling(str(HERE / "trace").encode(), rank)
+        size = ProfileManager.get_config()._size
 
         with ProfileManager.region("python:setup"):
             # Nothing but Python here, to show a region with no C under it.
@@ -144,9 +132,6 @@ def main():
                 if step % 5 == 4:
                     with ProfileManager.region("python:checkpoint"):
                         kernels.kernels_checkpoint(200000)
-
-        # Write the C trace *before* finalizing, then fold it in.
-        kernels.kernels_stop_profiling()
     results = run.results
 
     results.print_summary(title=f"one profile, two languages ({size} rank(s))")

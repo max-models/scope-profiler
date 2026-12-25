@@ -108,6 +108,34 @@ def _timing_summary(arrays) -> dict:
     }
 
 
+def _sampled_summary(stats: dict) -> dict:
+    """Return the summary row of a region that kept only some calls as events.
+
+    ``stats`` holds the exact statistics of every call (see
+    :attr:`RankPayload.call_stats
+    <scope_profiler.profile_manager.RankPayload.call_stats>`); fields it lacks
+    are zero, as for an empty row.
+    """
+    summary = {
+        "count": int(stats.get("count", 0)),
+        "gpu_count": 0,
+        "gpu_total": 0,
+    }
+    for field in (
+        "total",
+        "minimum",
+        "maximum",
+        "first",
+        "last",
+        "start_minimum",
+        "end_maximum",
+    ):
+        summary[field] = int(stats.get(field, 0))
+    summary["mean"] = float(stats.get("mean", 0.0))
+    summary["m2"] = float(stats.get("m2", 0.0))
+    return summary
+
+
 def _summary_records(summaries) -> np.ndarray:
     """Pack timing summaries into the index's compound dataset dtype."""
     records = np.empty(len(summaries), dtype=_SUMMARY_DTYPE)
@@ -217,7 +245,7 @@ def dataset_storage_options(
 #: Datasets at or below this many bytes of payload are stored contiguously
 #: rather than chunked when the file is closed. Chunked storage costs a full
 #: chunk plus a chunk-index B-tree per dataset the moment its first element is
-#: written - measured at ~10 KiB per dataset, against ~0.15 KiB contiguous --
+#: written - measured at ~10 KiB per dataset, against ~0.15 KiB contiguous -
 #: so a one-region profile paid ~190 KiB to store a few hundred bytes. Above
 #: this size the chunk overhead is negligible and chunking is what makes
 #: partial reads and compression possible, so it is left alone.
@@ -482,7 +510,7 @@ def initialize_columnar_layout(
 # Per-call columns only some runs record. Each is created the first time a
 # rank supplies it and back-filled for the ranks already in the file, exactly
 # like gpu_durations: a column that is absent means "this run did not record
-# it", never "these events had no value". That distinction is load-bearing --
+# it", never "these events had no value". That distinction is load-bearing -
 # ProfilingResults.call_graph switches on whether call_ids is present, and
 # reconstructs the nesting from the timestamps when it is not.
 #
@@ -846,7 +874,13 @@ def append_columnar_rank(
 
     resolved_sources = [sources.get(name, ("", -1, "")) for name in names]
     exclusive_totals = payload.exclusive_totals or {}
-    summaries = [_timing_summary(payload.regions[name]) for name in names]
+    call_stats = getattr(payload, "call_stats", None) or {}
+    summaries = [
+        _sampled_summary(call_stats[name])
+        if name in call_stats
+        else _timing_summary(payload.regions[name])
+        for name in names
+    ]
     index = h5file["rank_region_index"]
     if "exclusive_totals" not in index:
         # A file this process did not create, from a version that predates the
@@ -892,6 +926,18 @@ def append_columnar_rank(
             dtype=_SUMMARY_DTYPE,
         )
     _append(index["summary_statistics"], _summary_records(summaries))
+    if call_stats and "call_counts" not in index:
+        # Rows written before the first sampled region had every call as an
+        # event: their call count is their event count.
+        earlier = index["event_counts"][: len(index["ranks"]) - len(names)]
+        index.create_dataset(
+            "call_counts",
+            data=np.asarray(earlier, dtype=np.uint64),
+            maxshape=(None,),
+            chunks=True,
+        )
+    if "call_counts" in index:
+        _append(index["call_counts"], [summary["count"] for summary in summaries])
     return True
 
 
@@ -1035,11 +1081,13 @@ def rank_group_name(rank: int) -> str:
     return f"rank{rank}"
 
 
-def write_metadata(h5file, metadata: dict) -> None:
+def write_metadata(h5file, metadata: dict, rank: int | None = None) -> None:
     """Create the top-level ``metadata`` group from a run's metadata dict.
 
-    Only rank 0's metadata is stored: it describes the run as a whole. The
-    group holds attributes and no datasets.
+    Only rank 0's metadata is stored: it describes the run as a whole. Scalar
+    and list-valued fields are attributes; ``rank_placement`` (one record per
+    rank) is a dataset under the group, so a run of thousands of ranks stays
+    well inside HDF5's attribute size limit.
 
     Parameters
     ----------
@@ -1047,9 +1095,17 @@ def write_metadata(h5file, metadata: dict) -> None:
         Destination file, opened for writing.
     metadata : dict
         Environment metadata (see :mod:`scope_profiler.metadata`).
+    rank : int, optional
+        Rank of this process when the file is written through parallel HDF5.
+        Every rank creates the dataset collectively; only rank 0 fills it,
+        because the metadata is identical on every rank. The default writes
+        from the calling process.
     """
     meta_grp = h5file.create_group("metadata")
+    placement = metadata.get("rank_placement")
     for key, value in metadata.items():
+        if key == "rank_placement":
+            continue
         if isinstance(value, (list, tuple)):
             # h5py cannot infer a dtype for an empty list, and would store a
             # non-empty one as fixed-width bytes; be explicit so list-valued
@@ -1057,6 +1113,18 @@ def write_metadata(h5file, metadata: dict) -> None:
             meta_grp.attrs.create(key, list(value), dtype=h5py.string_dtype())
         else:
             meta_grp.attrs[key] = value
+    if placement:
+        from scope_profiler.placement import serialize_placement
+
+        encoded = [text.encode("utf-8") for text in serialize_placement(placement)]
+        width = max(1, max(len(text) for text in encoded))
+        dataset = meta_grp.create_dataset(
+            "rank_placement",
+            shape=(len(encoded),),
+            dtype=h5py.string_dtype("utf-8", width),
+        )
+        if rank in (None, 0):
+            dataset[:] = encoded
 
 
 def write_parallel_payload(
@@ -1117,7 +1185,7 @@ def write_parallel_payload(
     with h5py.File(file_path, "w", driver="mpio", comm=comm) as h5file:
         h5file.attrs[SCHEMA_ATTRIBUTE] = CURRENT_SCHEMA_VERSION
         h5file.attrs["storage_layout"] = "columnar"
-        write_metadata(h5file, root_metadata)
+        write_metadata(h5file, root_metadata, rank=rank)
 
         region_table = h5file.create_group("region_table")
         region_table.create_dataset(

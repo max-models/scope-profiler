@@ -5,7 +5,7 @@ requires = [ "setuptools", "wheel" ]
 
 [project]
 name = "scope-profiler"
-version = "0.9.0"
+version = "0.10.0"
 description = "Profile code regions in python, optionally with LIKWID markers."
 readme = "README.md"
 keywords = [ "python" ]
@@ -56,6 +56,16 @@ optional-dependencies.nvtx = [
   "nvtx",
 ]
 
+# the load of the CPU and the memory (scope_profiler.system_monitor)
+optional-dependencies.system-monitor = [
+  "psutil",
+]
+
+# the load of an NVIDIA GPU, with the system-monitor extra
+optional-dependencies.nvml = [
+  "nvidia-ml-py",
+]
+
 optional-dependencies.mcp = [
   "mcp>=1.6.0,<2.0.0",
 ]
@@ -103,7 +113,7 @@ optional-dependencies.dev = [
   "ruff >= 0.17, < 0.18",
   "scope-profiler[docs,fortran,line-profiler,mcp,mpi,notebook,nvtx,pproc,test,tui]",
 ]
-# The docs site (docs/, @max-models/starlight-theme): griffe reads the API reference, and
+# The docs site (docs/, @max-models/maxpages): griffe reads the API reference, and
 # nbclient/nbformat/ipykernel run the tutorials, which use the extras below.
 optional-dependencies.docs = [
   "griffe",
@@ -119,6 +129,8 @@ optional-dependencies.test = [
   # coverage[toml] so the [tool.coverage.*] tables in this file are read on
   # every supported Python, not only 3.11+.
   "coverage[toml]",
+  # Greenlet switches are followed when it is installed (test_async_profiling.py).
+  "greenlet",
   # Property-based tests for the nesting reconstruction and the HDF5 round
   # trip (src/scope_profiler/tests/unit/test_*_properties.py, test_h5_*.py).
   "hypothesis",
@@ -193,13 +205,11 @@ source = [ "src/scope_profiler", "*/site-packages/scope_profiler" ]
 precision = 2
 show_missing = true
 skip_covered = true
-# A ratchet, not a target: the measured total rounded down to a whole percent,
-# leaving the fraction as headroom. Raise it when coverage rises; never lower
-# it to make a red build green.
+# The floor of every max-models package. Never lower it to make a red build green.
 #
 # The CI job reaches the LIKWID and parallel-HDF5 paths a developer laptop
 # cannot, so its total is at or above what `coverage report` prints locally.
-fail_under = 89
+fail_under = 95
 exclude_also = [
   # Typing-only constructs that never execute.
   "if TYPE_CHECKING:",

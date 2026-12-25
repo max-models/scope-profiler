@@ -77,7 +77,7 @@ def test_read_native_h5_returns_regions_grouped_by_rank(tmp_path):
         metadata={"source": "native", "hostname": "node07"},
     )
 
-    ranks, metadata = read_native_h5(path)
+    ranks, metadata, _ = read_native_h5(path)
 
     assert list(ranks) == [2]
     assert list(ranks[2]) == ["solve"]
@@ -216,7 +216,7 @@ def test_a_multi_rank_profile_contributes_all_of_its_ranks(tmp_path):
                 ),
             )
 
-    ranks, _ = read_native_h5(path)
+    ranks, _, _ = read_native_h5(path)
     assert sorted(ranks) == [0, 1]
 
     results = load_traces(path)

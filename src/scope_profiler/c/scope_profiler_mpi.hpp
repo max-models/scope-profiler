@@ -12,10 +12,14 @@
 
 #include <mpi.h>
 
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace sp {
 namespace mpi {
@@ -271,6 +275,123 @@ inline int allreduce(
         communicator);
     return MPI_Allreduce(
         send_buffer, receive_buffer, count, datatype, operation, communicator);
+}
+
+/* Finalize the default context on every rank of `communicator` and write
+ * one profile for all of them, "<prefix>.h5", the layout of a Python MPI run:
+ * no per-rank files and no `scope-profiler import-native`. Collective: every
+ * rank must call it. Each rank packs its regions
+ * (sp_profiler_finalize_to_buffer()), rank 0 gathers them and writes the
+ * file (sp_write_merged_profile()). Returns the same sp_status on every rank.
+ *
+ * Where that cannot work - a build without HDF5, a rank whose profiler is
+ * not running or was set to the trace format - every rank writes its own
+ * file as sp_finalize() does, so nothing is lost. The gather's counts are
+ * MPI ints, so a run whose packed profiles exceed 2 GiB together is refused
+ * (SP_ERR_IO, with a message) rather than truncated.
+ *
+ * With SCOPE_PROFILER_NATIVE_PREFIX set, the program needs nothing else: no
+ * sp_init(), and this one call before MPI_Finalize(). */
+inline int finalize(MPI_Comm communicator = MPI_COMM_WORLD)
+{
+#ifdef SP_DISABLE_PROFILING
+    (void)communicator;
+    return SP_OK;
+#else
+    sp_profiler *profiler = sp_default_profiler();
+    int rank = 0;
+    int size = 1;
+    int ready;
+    int all_ready = 0;
+    int go = 1;
+    int status;
+    void *buffer = nullptr;
+    size_t bytes = 0;
+    long long mine;
+    std::vector<long long> sizes;
+    std::vector<int> counts;
+    std::vector<int> offsets;
+    unsigned char *received = nullptr;
+
+    MPI_Comm_rank(communicator, &rank);
+    MPI_Comm_size(communicator, &size);
+    ready = sp_profiler_is_active(profiler) && sp_hdf5_available() &&
+            sp_profiler_output_format(profiler) == SP_OUTPUT_HDF5;
+    MPI_Allreduce(&ready, &all_ready, 1, MPI_INT, MPI_MIN, communicator);
+    if (!all_ready) {
+        if (!sp_profiler_is_active(profiler)) {
+            return SP_ERR_INACTIVE;
+        }
+        if (sp_profiler_finalize(profiler) != 0) {
+            status = sp_profiler_last_error(profiler);
+            return status != SP_OK ? status : SP_ERR_IO;
+        }
+        return SP_OK;
+    }
+
+    const std::string prefix = sp_profiler_output_prefix(profiler);
+    status = sp_profiler_finalize_to_buffer(profiler, &buffer, &bytes);
+    mine = status == SP_OK ? static_cast<long long>(bytes) : -1;
+    if (rank == 0) {
+        sizes.resize(static_cast<size_t>(size));
+    }
+    MPI_Gather(&mine, 1, MPI_LONG_LONG, sizes.data(), 1, MPI_LONG_LONG, 0, communicator);
+    if (rank == 0) {
+        long long total = 0;
+
+        counts.resize(static_cast<size_t>(size));
+        offsets.resize(static_cast<size_t>(size));
+        for (int r = 0; r < size && go; ++r) {
+            if (sizes[r] < 0 || total + sizes[r] > INT_MAX) {
+                std::fprintf(stderr,
+                             sizes[r] < 0
+                                 ? "scope_profiler: rank %d could not pack its profile; "
+                                   "nothing written\n"
+                                 : "scope_profiler: the profiles of all ranks exceed 2 GiB "
+                                   "from rank %d on; nothing written\n",
+                             r);
+                go = 0;
+                break;
+            }
+            counts[r] = static_cast<int>(sizes[r]);
+            offsets[r] = static_cast<int>(total);
+            total += sizes[r];
+        }
+        if (go) {
+            received = static_cast<unsigned char *>(std::malloc(total > 0 ? total : 1));
+            go = received != nullptr;
+        }
+    }
+    MPI_Bcast(&go, 1, MPI_INT, 0, communicator);
+    if (!go) {
+        std::free(buffer);
+        std::free(received);
+        return SP_ERR_IO;
+    }
+    MPI_Gatherv(buffer, static_cast<int>(bytes), MPI_BYTE, received, counts.data(),
+                offsets.data(), MPI_BYTE, 0, communicator);
+    std::free(buffer);
+    if (rank == 0) {
+        /* Every packed profile is a multiple of 8 bytes, so each one starts
+         * 8-byte aligned in the malloc'd receive buffer. */
+        std::vector<const void *> parts(static_cast<size_t>(size));
+        std::vector<size_t> lengths(static_cast<size_t>(size));
+        const std::string path = prefix + ".h5";
+        const size_t slash = prefix.find_last_of('/');
+        const std::string label = slash == std::string::npos ? prefix : prefix.substr(slash + 1);
+
+        for (int r = 0; r < size; ++r) {
+            parts[r] = received + offsets[r];
+            lengths[r] = static_cast<size_t>(counts[r]);
+        }
+        status = sp_write_merged_profile(
+            path.c_str(), label.empty() ? nullptr : label.c_str(), parts.data(),
+            lengths.data(), size);
+        std::free(received);
+    }
+    MPI_Bcast(&status, 1, MPI_INT, 0, communicator);
+    return status;
+#endif
 }
 
 } // namespace mpi

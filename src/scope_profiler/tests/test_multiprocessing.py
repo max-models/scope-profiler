@@ -86,6 +86,8 @@ def test_a_forked_child_stops_tracking_the_parents_session(tmp_path):
         with manager.profile_region("parent_work"):
             pass
         result = _run_in_fork(in_child)
+        # The parent's own session is untouched by what the child did.
+        assert manager.get_config().tracker.threads
 
     assert result == {
         "tasks": 0,
@@ -93,8 +95,6 @@ def test_a_forked_child_stops_tracking_the_parents_session(tmp_path):
         "restored": True,
         "profile_hook": True,
     }
-    # The parent's own session is untouched by what the child did.
-    assert manager.get_config().tracker.threads
 
 
 @requires_fork

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Benchmark the HDF5 write, read and summary paths
-================================================
+Output and summary cost
+=======================
+
+Benchmark of the HDF5 write, read and summary paths.
 
 The counterpart to ``benchmark_overhead.py``: that one measures what
 instrumentation costs *during* a run, this one measures what a run costs

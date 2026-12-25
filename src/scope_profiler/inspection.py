@@ -94,6 +94,9 @@ def _metadata_sections(metadata: dict) -> list:
         ("Parallelism", take(_PARALLELISM_FIELDS)),
     ]
 
+    # Printed as a grouped summary of its own (see _print_placement), not as
+    # a line of JSON blobs under "Other".
+    remaining.pop("rank_placement", None)
     modules = remaining.pop("modules", None)
 
     slurm = sorted(
@@ -119,7 +122,12 @@ def _print_metadata(metadata: dict, full: bool, stream) -> None:
         return
 
     sections, modules = _metadata_sections(metadata)
-    key_width = max(len(str(key)) for key in metadata)
+    # Placement has a section of its own (see _print_placement), so it does
+    # not set the width of the metadata key column.
+    key_width = max(
+        (len(str(key)) for key in metadata if key != "rank_placement"),
+        default=0,
+    )
 
     print("Metadata", file=stream)
     for title, entries in sections:
@@ -137,6 +145,36 @@ def _print_metadata(metadata: dict, full: bool, stream) -> None:
             print(f"    {module}", file=stream)
         if not modules:
             print("    (none loaded)", file=stream)
+    print(file=stream)
+
+
+def _print_placement(results, stream) -> None:
+    """Print where the ranks ran: ranks per host and NUMA node, and warnings."""
+    entries = results.rank_placement
+    if not entries:
+        return
+    from scope_profiler.placement import host_label, number_ranges, placement_report
+
+    report = placement_report(entries)
+    print(
+        f"Placement ({len(entries)} rank(s) on {len(report['hosts'])} host(s))",
+        file=stream,
+    )
+    for host in report["hosts"]:
+        nodes = host["numa"]
+        print(
+            f"  {host_label(host)}: {len(host['ranks'])} rank(s) "
+            f"(ranks {number_ranges(host['ranks'])}), "
+            f"{len(nodes) or 'no'} NUMA node(s)",
+            file=stream,
+        )
+        for node, ranks in sorted(nodes.items()):
+            print(
+                f"    node {node}: {len(ranks)} rank(s) (ranks {number_ranges(ranks)})",
+                file=stream,
+            )
+    for warning in report["warnings"]:
+        print(f"  ! {warning}", file=stream)
     print(file=stream)
 
 
@@ -164,6 +202,120 @@ def _print_region_sources(results, names, stream) -> None:
         print(f"  {name}  ({region.source_file}:{region.source_lineno})", file=stream)
         for line in region.source_text.rstrip("\n").splitlines():
             print(f"    {line}", file=stream)
+    print(file=stream)
+
+
+#: A region whose average call is shorter than this many begin/end pairs is
+#: flagged: the profiler's own cost is then more than ~1/SHORT_CALL_FACTOR of
+#: what it reports.
+SHORT_CALL_FACTOR = 20
+
+#: A region whose calls cost the profiler more than this fraction of the wall
+#: clock (per rank) is flagged: the regions enclosing it are inflated by that
+#: much.
+INFLATION_FRACTION = 0.01
+
+
+def overhead_report(results, rows=None) -> dict | None:
+    """Estimate what the profiler's own begin/end pairs cost a run.
+
+    Needs the cost of one pair, which the native (C/C++) profiler measures
+    and stores as ``profiler_overhead_ns`` in the run metadata.
+
+    Parameters
+    ----------
+    results : ProfilingResults
+        The run.
+    rows : list of dict, optional
+        Region rows as :func:`~scope_profiler.summary.region_rows` builds them
+        (default: every region).
+
+    Returns
+    -------
+    dict or None
+        None when the run did not record its overhead. Otherwise
+        ``overhead_ns`` (one pair), ``calls``, ``overhead_s`` (per rank, on
+        average), ``fraction`` (of the wall clock, when known) and ``flagged``:
+        the regions whose calls are too short to time well (``"short"``:
+        average below :data:`SHORT_CALL_FACTOR` pairs) or too many (``"many"``:
+        their pairs cost more than :data:`INFLATION_FRACTION` of the wall
+        clock, which the regions around them absorb), each with ``name``,
+        ``calls``, ``avg``, ``overhead_s`` and ``reasons``.
+    """
+    try:
+        overhead_ns = float(results.metadata.get("profiler_overhead_ns", -1.0))
+    except (TypeError, ValueError):
+        return None
+    if not overhead_ns > 0:
+        return None
+    if rows is None:
+        rows = region_rows(results)
+    num_ranks = max(int(results.num_ranks or 1), 1)
+    span = _time_span(results)
+    calls = sum(int(row["calls"] or 0) for row in rows)
+    overhead_s = calls * overhead_ns / 1e9 / num_ranks
+    flagged = []
+    for row in rows:
+        row_calls = int(row["calls"] or 0)
+        if not row_calls:
+            continue
+        row_overhead = row_calls * overhead_ns / 1e9 / num_ranks
+        reasons = []
+        if (
+            row["avg"] is not None
+            and row["avg"] * 1e9 < SHORT_CALL_FACTOR * overhead_ns
+        ):
+            reasons.append("short")
+        if span and row_overhead > INFLATION_FRACTION * span:
+            reasons.append("many")
+        if reasons:
+            flagged.append(
+                {
+                    "name": row["name"],
+                    "calls": row_calls,
+                    "avg": row["avg"],
+                    "overhead_s": row_overhead,
+                    "reasons": reasons,
+                },
+            )
+    flagged.sort(key=lambda item: item["overhead_s"], reverse=True)
+    return {
+        "overhead_ns": overhead_ns,
+        "calls": calls,
+        "overhead_s": overhead_s,
+        "fraction": overhead_s / span if span else None,
+        "flagged": flagged,
+    }
+
+
+def _print_overhead(report: dict, stream) -> None:
+    """Print :func:`overhead_report`'s estimate under the region table."""
+    line = (
+        f"Profiler overhead: {report['overhead_ns']:.1f} ns per begin/end pair, "
+        f"{report['calls']} calls, ~{report['overhead_s']:.3g} s per rank"
+    )
+    if report["fraction"] is not None:
+        line += f" ({100 * report['fraction']:.2g}% of the wall clock)"
+    print(line, file=stream)
+    for item in report["flagged"]:
+        notes = []
+        if "short" in item["reasons"]:
+            notes.append(
+                f"calls of {item['avg'] * 1e9:.0f} ns average are under "
+                f"{SHORT_CALL_FACTOR}x the overhead"
+            )
+        if "many" in item["reasons"]:
+            notes.append(
+                f"its {item['calls']} calls add ~{item['overhead_s']:.3g} s to "
+                "the regions around it"
+            )
+        print(f"  ! {item['name']}: {'; '.join(notes)}", file=stream)
+    if report["flagged"]:
+        print(
+            "  Turn such regions off, pause them, or keep only their statistics "
+            "(see the C/C++ guide, 'Hot loops').",
+            file=stream,
+        )
     print(file=stream)
 
 
@@ -249,6 +401,7 @@ def inspect_file(
 
     if show_metadata:
         _print_metadata(results.metadata, full=full, stream=stream)
+        _print_placement(results, stream)
 
     if show_regions:
         rows = region_rows(
@@ -282,6 +435,10 @@ def inspect_file(
             ranks=ranks,
             stream=stream,
         )
+
+        report = overhead_report(results, rows)
+        if report is not None:
+            _print_overhead(report, stream)
 
     if source:
         _print_region_sources(results, source, stream)

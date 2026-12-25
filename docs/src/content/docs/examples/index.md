@@ -6,7 +6,7 @@ sidebar:
 ---
 
 > **Install for all notebooks:**
-> `pip install "scope-profiler[notebook,pproc,line-profiler]"`. Notebooks 1
+> `uv pip install "scope-profiler[notebook,pproc,line-profiler]"`. Notebooks 1
 > and 4 use only the base install; notebook 2 also needs pandas (`pproc`),
 > notebooks 3, 6 and 8 need `pproc`, and notebook 7 needs all three extras.
 
@@ -45,7 +45,7 @@ The single command above installs everything. For a smaller environment, use
 only the extras named beside the notebooks you plan to run.
 
 ```bash
-pip install "scope-profiler[notebook,pproc,line-profiler]"
+uv pip install "scope-profiler[notebook,pproc,line-profiler]"
 ```
 
 ## Scripts

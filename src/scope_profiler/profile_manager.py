@@ -26,6 +26,7 @@ import numpy as np
 from scope_profiler.call_stack import (
     NestingError,
     build_call_arrays,
+    exclusive_totals_ns,
     regions_from_snapshot,
 )
 from scope_profiler.profile_config import (
@@ -168,6 +169,8 @@ class RankPayload(NamedTuple):
     aggregate_stats: dict | None = None
 
     lanes: dict | None = None
+
+    call_stats: dict | None = None
     """Region name -> timing arrays, in nanoseconds.
 
     Values are ``(start_times, end_times)`` for CPU timing only, or
@@ -206,6 +209,12 @@ class RankPayload(NamedTuple):
     or None when the run did not track threads. The per-call ``thread_ids``
     and ``task_ids`` columns index into these.
     """
+    """Region name -> exact statistics of a region that kept only some of its
+    calls as events (a native region with timeline sampling): ``count``,
+    ``total``, ``minimum``, ``maximum``, ``first``, ``last``,
+    ``start_minimum``, ``end_maximum``, ``mean``, ``m2``, in nanoseconds.
+    Written to the summary row and the ``call_counts`` column instead of
+    statistics computed from the events."""
 
 
 class _LifecycleState(Enum):
@@ -308,6 +317,7 @@ class _ProfilingSession(ContextDecorator):
         return_results,
         native_traces,
         suppress_notes=False,
+        reuse_active=False,
     ):
         self._manager = manager
         self._setup_kwargs = setup_kwargs
@@ -316,8 +326,10 @@ class _ProfilingSession(ContextDecorator):
         self._return_results = return_results
         self._native_traces = native_traces
         self._suppress_notes = suppress_notes
+        self._reuse_active = reuse_active
         self.results = None
         self._root_region = None
+        self._joined = False
 
     def _recreate_cm(self):
         """Give every decorated invocation its own session state."""
@@ -329,9 +341,16 @@ class _ProfilingSession(ContextDecorator):
             self._return_results,
             self._native_traces,
             self._suppress_notes,
+            self._reuse_active,
         )
 
     def __enter__(self):
+        if self._reuse_active and self._manager._has_live_run():
+            # Join the run that is already going: it owns the setup, the
+            # finalization and the file, so this block only records into it.
+            self._joined = True
+            return self
+        self._joined = False
         self._manager.setup(**self._setup_kwargs)
         # Keep every region created in the session under one interval.  Apart
         # from making the total elapsed time explicit, this gives call-graph
@@ -342,6 +361,8 @@ class _ProfilingSession(ContextDecorator):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
+        if self._joined:
+            return False
         try:
             self._root_region.__exit__(exc_type, exc_value, traceback)
         finally:
@@ -355,17 +376,103 @@ class _ProfilingSession(ContextDecorator):
                 )
             finally:
                 # The session is the profiling window, so its end is where
-                # the thread, asyncio and greenlet hooks come out again --
+                # the thread, asyncio and greenlet hooks come out again -
                 # setup() installed them, and leaving them behind would have
                 # a later, unrelated event loop still feeding a finished run.
                 # (setup()/finalize() used directly instead keep them until
                 # the next setup(), since finalize() there can be a
-                # checkpoint in the middle of a run.)
-                config = self._manager._config
-                if config is not None and config.tracker is not None:
-                    config.tracker.uninstall()
-                self._manager._stop_mpi_call_profiling()
+                # checkpoint in the middle of a run.)  For the same reason
+                # the regions are switched off: the file is written, so
+                # anything recorded after this point would cost time and go
+                # nowhere.
+                self._manager._end_session()
         return False
+
+
+class _WorkScope:
+    """A region whose calls report their ``work`` (``region(..., work=n)``).
+
+    Only the region's own calls take it, not the regions called inside them.
+    """
+
+    __slots__ = ("_region", "_start", "_values")
+
+    def __init__(self, region, values):
+        self._region = region
+        self._values = values
+        self._start = 0
+
+    def __enter__(self):
+        self._start = perf_counter_ns()
+        return self._region.__enter__()
+
+    def __exit__(self, *exc_info):
+        try:
+            return self._region.__exit__(*exc_info)
+        finally:
+            ProfileManager._record_work(
+                self._start, perf_counter_ns(), self._values, self._region.region_name
+            )
+
+
+class CollectiveRegion:
+    """A region that times the wait at a collective apart from the collective.
+
+    ``sp.region("exchange", collective=comm)`` first calls ``comm.Barrier()``
+    inside a region named ``exchange.wait`` and then times the body as
+    ``exchange``: the wait is the time this rank spent waiting for the
+    slowest one to arrive, and the body is the collective (or other work)
+    itself. Opt-in, since the extra barrier is a synchronisation the program
+    would not otherwise do.
+
+    The wrapper delegates everything else (``region_name``, ``tags``,
+    ``wrap``, ...) to the region it wraps.
+    """
+
+    __slots__ = ("_collective", "_manager", "_name", "_region", "_tags", "_wait_region")
+
+    def __init__(self, region, name: str, collective, manager, tags=None) -> None:
+        self._region = region
+        self._name = name
+        self._collective = collective
+        self._manager = manager
+        self._tags = tuple(tags) if tags else None
+        self._wait_region = None
+
+    @property
+    def wait_region_name(self) -> str:
+        """Name of the region that times the wait before the body."""
+        return f"{self._name}.wait"
+
+    def _barrier(self):
+        """The communicator's barrier, unwrapping a ``ProfiledMPIComm``."""
+        target = getattr(self._collective, "communicator", self._collective)
+        barrier = getattr(target, "Barrier", None) or getattr(target, "barrier", None)
+        if barrier is None:
+            raise TypeError(
+                "collective= expects a communicator with Barrier() or barrier() "
+                f"(got {type(self._collective).__name__})",
+            )
+        return barrier
+
+    def __getattr__(self, name):
+        return getattr(self._region, name)
+
+    def __enter__(self):
+        barrier = self._barrier()
+        if self._wait_region is None:
+            # Same tags as the body, so an opt-in tag or a tag filter keeps
+            # the wait and the work consistent.
+            self._wait_region = self._manager.region(
+                self.wait_region_name,
+                tags=self._tags,
+            )
+        with self._wait_region:
+            barrier()
+        return self._region.__enter__()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._region.__exit__(exc_type, exc_value, traceback)
 
 
 class ProfileManager:
@@ -473,7 +580,7 @@ class ProfileManager:
             The per-rank entries are sorted by rank: payloads arrive in
             whatever order the ranks send them, and pooled statistics sum the
             per-rank arrays in dict order, so leaving arrival order in place
-            would make averages differ in their last bits from run to run --
+            would make averages differ in their last bits from run to run -
             and from the file, which is read back in rank order.
             """
             from scope_profiler.mpi_region import MPIRegion
@@ -603,11 +710,33 @@ class ProfileManager:
         return not opt_in.isdisjoint(cls._enabled_tags)
 
     @classmethod
+    def _records_work(cls, region) -> bool:
+        """Whether a call of ``region`` is recorded with per-call metadata."""
+        return (
+            not isinstance(region, DisabledProfileRegion)
+            and cls.is_active()
+            and not cls._config.aggregation_mode
+        )
+
+    @staticmethod
+    def _work_values(amount, unit) -> dict:
+        """The ``work`` (and ``work_unit``) metadata of a call; ``amount`` must be a number."""
+        if isinstance(amount, bool) or not isinstance(amount, (int, float, np.number)):
+            raise TypeError(f"work must be a number, got {type(amount).__name__}")
+        values = {"work": float(amount) if isinstance(amount, np.number) else amount}
+        if unit is not None:
+            values["work_unit"] = str(unit)
+        return values
+
+    @classmethod
     def region(
         cls,
         region_name,
         functions=None,
         tags=None,
+        work=None,
+        work_unit=None,
+        collective=None,
     ) -> BaseProfileRegion:
         """
         Get the profiling region named ``region_name``, creating it if needed.
@@ -636,10 +765,34 @@ class ProfileManager:
             name with a different non-None tag set raises ``ValueError``. A
             region carrying a tag registered with :meth:`register_opt_in_tag`
             is disabled unless the run enables that tag.
+        work : float, optional
+            The work of each call of the block, for time per unit of work
+            (as :meth:`work`, but only this region's calls report it). Used
+            only when the call is recorded: while the region is disabled or
+            the profiler inactive, and in aggregation mode, the region is
+            returned as it is.
+        work_unit : str, optional
+            The name of the unit of ``work``.
+        collective : mpi4py communicator, optional
+            Split the wait before a collective from the collective itself:
+            entering the region first calls the communicator's
+            ``Barrier()`` inside a region named ``<region_name>.wait``, then
+            times the body as ``<region_name>``. Off by default, because the
+            extra barrier is a synchronisation the program would not
+            otherwise do; every rank must pass the option (or none may),
+            since a barrier entered on some ranks only would hang. Regions
+            called *before* the body on some ranks but not others are not
+            what this measures: it assumes the code before the collective is
+            balanced, and blames the spread of the arrival times on the
+            wait. A ``ProfiledMPIComm`` is unwrapped, so the barrier itself is
+            not recorded twice.
 
         Returns
         -------
-        ProfileRegion : The ProfileRegion instance.
+        ProfileRegion : The ProfileRegion instance (a scope that reports
+            ``work`` around it when ``work`` is given and recorded, and a
+            :class:`CollectiveRegion` that adds the wait region when
+            ``collective`` is given).
 
         Notes
         -----
@@ -684,7 +837,20 @@ class ProfileManager:
         if functions is not None:
             for func in functions:
                 region.add_function(func)
-        return region
+        scope = (
+            _WorkScope(region, cls._work_values(work, work_unit))
+            if work is not None and cls._records_work(region)
+            else region
+        )
+        if collective is not None:
+            return CollectiveRegion(
+                scope,
+                region_name,
+                collective,
+                cls,
+                tags=region.tags,
+            )
+        return scope
 
     #: Original name for :meth:`region`, kept so existing instrumentation
     #: keeps working unchanged. Same object, not a forwarding wrapper: this
@@ -730,6 +896,15 @@ class ProfileManager:
             },
         )
         return object.__new__(isolated_cls)
+
+    @classmethod
+    def _record_work(cls, start: int, end: int, values: dict, region_name: str):
+        """Attach ``values`` to the calls of ``region_name`` between ``start`` and ``end``.
+
+        Unlike :meth:`metadata`, the regions called inside do not take them.
+        """
+        if cls.is_active() and cls._config is not None:
+            cls._metadata_scopes.append((start, end, values, region_name))
 
     @classmethod
     def _bind_decorated_region(
@@ -1024,6 +1199,8 @@ class ProfileManager:
         metadata=None,
         record_outcome: bool = False,
         tags: Iterable[str] | None = None,
+        work: float | Callable[..., float] | None = None,
+        work_unit: str | None = None,
     ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
 
     @classmethod
@@ -1034,6 +1211,8 @@ class ProfileManager:
         metadata=None,
         record_outcome=False,
         tags=None,
+        work=None,
+        work_unit=None,
     ):
         """
         Decorator factory for profiling a function.
@@ -1057,6 +1236,17 @@ class ProfileManager:
             Labels persisted with the region, as for :meth:`region`. An
             opt-in tag (see :meth:`register_opt_in_tag`) leaves the function
             unprofiled unless the run enables it.
+        work : float or callable, optional
+            The work each call does, for time per unit of work (as
+            :meth:`work`): a number, or a callable that receives the decorated
+            function's ``(*args, **kwargs)`` and returns one, e.g.
+            ``work=lambda self, x: len(x)``. It is evaluated only when the call
+            is recorded (the region enabled, its opt-in tag on, the profiler
+            active), so a library can declare it at no cost while its tag is
+            off. In aggregation mode, which keeps no per-call data, it is
+            skipped.
+        work_unit : str, optional
+            The name of the unit of ``work``, e.g. ``"cells"``.
 
         Returns
         -------
@@ -1086,6 +1276,20 @@ class ProfileManager:
             recursive_override = recursive
 
             def invoke(*args, **kwargs):
+                if work is None or cls._config.aggregation_mode:
+                    return _invoke_values(args, kwargs)
+                # The work is this region's own: a scope that only its calls take,
+                # not the regions called inside it.
+                values = cls._work_values(
+                    work(*args, **kwargs) if callable(work) else work, work_unit
+                )
+                start = perf_counter_ns()
+                try:
+                    return _invoke_values(args, kwargs)
+                finally:
+                    cls._record_work(start, perf_counter_ns(), values, name)
+
+            def _invoke_values(args, kwargs):
                 if metadata is None:
                     values = {}
                 else:
@@ -1596,7 +1800,11 @@ class ProfileManager:
             any_metadata = False
             for start, end in zip(starts, ends):
                 values = {}
-                for scope_start, scope_end, metadata in scopes:
+                for scope_start, scope_end, metadata, *region in scopes:
+                    # A scope with a region (the work of `profile(work=...)`) is
+                    # that region's only.
+                    if region and region[0] != name:
+                        continue
                     if int(start) >= scope_start and int(end) <= scope_end:
                         values.update(metadata)
                 rows.append(values)
@@ -1633,7 +1841,7 @@ class ProfileManager:
         merged = dict(snapshot)
         metadata = {}
         for path in find_traces(traces):
-            ranks, _ = read_native_ranks(path)
+            ranks, _, _ = read_native_ranks(path)
             for name, region in ranks.get(config._rank, {}).items():
                 if name in merged:
                     raise ValueError(
@@ -2163,15 +2371,31 @@ class ProfileManager:
         need_results = return_results or (verbose and not write_file)
         need_payload = write_file or need_results
 
-        # The node count needs every rank's host name, so it is the one
-        # metadata field gathered here rather than at setup(), which issues no
-        # collective. It runs before the LIKWID read-back below: that forks,
-        # and Open MPI does not support collectives on a forked rank. Every
-        # rank ends up with the same value, as the parallel HDF5 writer needs.
-        if need_payload and config.comm is not None:
-            from scope_profiler.metadata import count_nodes
+        # Where each rank ran, and the node count derived from it, needs every
+        # rank's host name and CPU affinity, so it is the metadata gathered
+        # here rather than at setup(), which issues no collective. It runs
+        # before the LIKWID read-back below: that forks, and Open MPI does not
+        # support collectives on a forked rank. Every rank ends up with the
+        # same values, as the parallel HDF5 writer needs.
+        if need_payload:
+            from scope_profiler.placement import (
+                collect_placement,
+                gather_placement,
+                prepare_placement,
+            )
 
-            config.metadata["num_nodes"] = count_nodes(config.comm)
+            if config.comm is not None:
+                placement, num_nodes = gather_placement(
+                    config.comm,
+                    config.metadata_detail,
+                )
+                config.metadata["num_nodes"] = num_nodes
+            else:
+                placement = prepare_placement(
+                    [collect_placement()],
+                    config.metadata_detail,
+                )
+            config.metadata["rank_placement"] = placement
 
         # 1. Copy this run's timestamps out of the live buffers. The copy is
         # both what gets written and what gets returned, so the file and the
@@ -2239,14 +2463,28 @@ class ProfileManager:
         # the transport below needs no special case: by the time anything is
         # written or gathered, a mixed-language run looks like a single-
         # language one.
+        # The libraries that started by themselves (native_regions) are
+        # handed off here, every finalize(), and merged the same way.
+        handed_off = config.collect_native()
+        if handed_off:
+            extra = [] if native_traces is None else native_traces
+            if isinstance(extra, (str, os.PathLike)):
+                extra = [extra]
+            native_traces = [*extra, *handed_off]
         if native_traces is not None and need_payload:
-            snapshot, native_metadata = cls._merge_native_snapshot(
-                snapshot,
-                native_traces,
-                config,
-            )
+            try:
+                snapshot, native_metadata = cls._merge_native_snapshot(
+                    snapshot,
+                    native_traces,
+                    config,
+                )
+            finally:
+                for path in handed_off:
+                    path.unlink(missing_ok=True)
             if native_metadata and not config.aggregation_mode:
                 event_metadata = {**event_metadata, **native_metadata}
+        for path in handed_off:
+            path.unlink(missing_ok=True)
 
         # 4. Reconstruct this rank's nesting, now that its region set is
         # complete (native traces included). Done here, once, rather than by
@@ -2585,6 +2823,15 @@ class ProfileManager:
         cheap enough to call every few time steps. Calls that are still open
         are left out.
 
+        ``"exclusive"`` is the time of a region's calls less that of the
+        regions called inside them (its own time): the exclusive times of all
+        regions add up to the time spent in profiled regions, so they stack
+        into a breakdown of it. With ``aggregation_mode`` it is kept as the
+        calls end, at a constant cost per read; otherwise it is reconstructed
+        from the buffered calls of the run so far, at a cost that grows with
+        them, and None where the calls do not nest (threads profiled without
+        ``track_threads``).
+
         Parameters
         ----------
         regions : str or iterable of str, optional
@@ -2594,8 +2841,9 @@ class ProfileManager:
         Returns
         -------
         dict
-            Region name -> ``{"num_calls", "total", "mean", "min", "max"}``,
-            durations in seconds, in the order the regions were defined.
+            Region name -> ``{"num_calls", "total", "mean", "min", "max",
+            "exclusive"}``, durations in seconds, in the order the regions
+            were defined.
         """
         if isinstance(regions, str):
             regions = (regions,)
@@ -2621,9 +2869,19 @@ class ProfileManager:
                         "mean": aggregate["total"] / count / 1e9,
                         "min": aggregate["minimum"] / 1e9,
                         "max": aggregate["maximum"] / 1e9,
+                        "exclusive": aggregate["exclusive"] / 1e9,
                     }
             return timings
-        for name, arrays in cls._snapshot_regions().items():
+        snapshot = cls._snapshot_regions()
+        recorded = {name: arrays for name, arrays in snapshot.items() if len(arrays[0])}
+        # the nesting is of every region, wanted or not: a region left out
+        # still takes its time out of its parent's. Calls that do not nest
+        # (threads profiled without track_threads) have no exclusive time
+        try:
+            exclusive = exclusive_totals_ns(recorded) if recorded else {}
+        except NestingError:
+            exclusive = None
+        for name, arrays in snapshot.items():
             if not wanted(name):
                 continue
             durations = (
@@ -2637,6 +2895,7 @@ class ProfileManager:
                     "mean": float(durations.mean()),
                     "min": float(durations.min()),
                     "max": float(durations.max()),
+                    "exclusive": None if exclusive is None else exclusive[name] / 1e9,
                 }
         return timings
 
@@ -2689,6 +2948,11 @@ class ProfileManager:
             and cls._lifecycle_state
             in {_LifecycleState.ACTIVE, _LifecycleState.FINALIZED}
         )
+
+    @classmethod
+    def _has_live_run(cls) -> bool:
+        """Whether a run is set up and not yet finalized (setup() would refuse)."""
+        return cls._configured and cls._lifecycle_state is _LifecycleState.ACTIVE
 
     @classmethod
     def last_results(cls):
@@ -2786,7 +3050,7 @@ class ProfileManager:
             Path to the output profiling data file (default: "profiling_data.h5").
         label : str or None, optional
             Short name for this run (default: None, i.e. the output file's
-            stem). Post-processing uses it wherever a run has to be named --
+            stem). Post-processing uses it wherever a run has to be named -
             chart legends, the summary heading, ``scope-profiler inspect``,
             the JSON statistics - which is what makes several runs
             distinguishable when they are compared::
@@ -2999,6 +3263,7 @@ class ProfileManager:
             .union(cls._region_tag_filter or ())
         )
         cls.set_config(config=config)
+        config.start_native_collection()
         cls._requested_output = requested_output
         if auto_finalize:
             cls._register_auto_finalize()
@@ -3016,13 +3281,15 @@ class ProfileManager:
         native_traces=None,
         output=_UNSET,
         replace: bool = False,
+        reuse_active: bool = False,
         config_path: str | os.PathLike[str] | None = None,
         **overrides: "Unpack[SetupOptions]",
     ):
         """Return a context manager that sets up and finalizes profiling.
 
         Every argument other than ``verbose``, ``verbose_line_profiler``,
-        ``suppress_notes``, ``return_results`` and ``native_traces`` is passed to :meth:`setup`,
+        ``suppress_notes``, ``return_results``, ``native_traces`` and
+        ``reuse_active`` is passed to :meth:`setup`,
         with the same meaning and precedence there - ``options`` (a
         :class:`~scope_profiler.profile_config.ProfilingOptions`),
         ``config_path``, and any setting as a keyword::
@@ -3035,6 +3302,22 @@ class ProfileManager:
 
         Finalization runs even when the profiled block raises; the original
         exception is preserved.
+
+        The session is the profiling window: once the block has exited, the
+        manager is back in the state :meth:`reset` leaves, with
+        :meth:`is_active` False and every instrumented region calling
+        straight through until the next :meth:`setup` or ``session()``. Only
+        :meth:`last_results` (and ``run.results``) are kept. Use
+        :meth:`setup` and :meth:`finalize` directly for a run that should
+        keep recording after a checkpoint.
+
+        With ``reuse_active=True``, a session entered while another run of
+        this manager is set up and not yet finalized (for example under
+        ``scope-profiler run``) joins that run instead of raising: it sets up
+        nothing, its block records into the outer run, and leaving it neither
+        finalizes nor resets anything, so ``run.results`` stays None. Without
+        such a run it is an ordinary session. ``replace=True`` and
+        ``reuse_active=True`` exclude each other.
 
         ``native_traces`` is handed to :meth:`finalize`, which folds the
         output of a C or Fortran library profiled in this same process into
@@ -3049,6 +3332,8 @@ class ProfileManager:
                     solve()
             results = run.results
         """
+        if replace and reuse_active:
+            raise TypeError("replace and reuse_active cannot be combined")
         setup_kwargs: dict = dict(overrides)
         if output is not _UNSET:
             setup_kwargs["output"] = output
@@ -3066,6 +3351,7 @@ class ProfileManager:
             return_results,
             native_traces,
             suppress_notes,
+            reuse_active,
         )
 
     @classmethod
@@ -3091,6 +3377,8 @@ class ProfileManager:
             previous.tracker.uninstall()
         if previous is not None:
             previous.stop_memory_profiling()
+            if previous is not config:
+                previous.stop_native_collection()
         cls._config = config  # Update the config
         cls._last_results = None
         cls._requested_output = None
@@ -3166,6 +3454,7 @@ class ProfileManager:
             cls._config.tracker.uninstall()
         if cls._config is not None:
             cls._config.stop_memory_profiling()
+            cls._config.stop_native_collection()
         cls._config = None
         cls._last_results = None
         cls._requested_output = None
@@ -3183,7 +3472,9 @@ class ProfileManager:
         configured, every region disabled until the next :meth:`setup`.
         Decorated functions and :meth:`define_region` definitions stay
         registered, and decorated functions call straight through until then.
-        Meant for test suites that profile in more than one test::
+        A :meth:`session` does this itself when its block exits; call it
+        after :meth:`setup` and :meth:`finalize`, and in test suites that
+        profile in more than one test::
 
             @pytest.fixture(autouse=True)
             def _fresh_profiler():
@@ -3196,6 +3487,18 @@ class ProfileManager:
         cls._region_cls = DisabledProfileRegion
         for _name, func, _bound, _tags in cls._decorated_functions():
             _bound[:] = [None, func, True]
+
+    @classmethod
+    def _end_session(cls) -> None:
+        """Return to the unconfigured state at the end of a session.
+
+        :meth:`reset`, which also uninstalls the thread, asyncio and greenlet
+        hooks and the mpi4py proxies, but keeping :meth:`last_results`, so
+        that ``return_results=True`` stays readable after the block.
+        """
+        results = cls._last_results
+        cls.reset()
+        cls._last_results = results
 
     @classmethod
     def _reset(cls) -> None:

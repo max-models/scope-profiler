@@ -22,7 +22,7 @@ SP_MODULE := $(shell $(PYTHON) -c "import scope_profiler.native_trace as t; prin
 # build artefacts here.
 ifeq ($(strip $(SP_MODULE)),)
 ifneq ($(MAKECMDGOALS),clean)
-$(error Cannot locate scope_profiler.f90. Is scope-profiler installed for $(PYTHON)? Try `pip install -e .` from the repository root, or point PYTHON at the interpreter that has it: make PYTHON=/path/to/python)
+$(error Cannot locate scope_profiler.f90. Is scope-profiler installed for $(PYTHON)? Try `uv pip install -e .` from the repository root, or point PYTHON at the interpreter that has it: make PYTHON=/path/to/python)
 endif
 endif
 

@@ -1,58 +1,26 @@
 name: Static analysis
 
+# One job per pre-commit hook, plus the type checks and the README check: see
+# shared_static_analysis.yml in the Python template of max-models.
+
 on:
   push:
     branches:
       - main
       - devel
+  # any base: a stacked pull request targets the branch below it
   pull_request:
-    branches:
-      - main
-      - devel
 
-defaults:
-  run:
-    shell: bash
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: static-analysis-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  cloc:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout the code
-        uses: actions/checkout@v4
-
-      - name: Download and run cloc
-        run: |
-          curl -s https://raw.githubusercontent.com/AlDanial/cloc/master/cloc > cloc
-          chmod +x cloc
-          ./cloc --version
-          ./cloc $(git ls-files)
-
-  ruff:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout the code
-        uses: actions/checkout@v4
-
-      - name: Linting with ruff (including import sorting)
-        run: |
-          # Same pin as the dev extra, so a new ruff release cannot fail a
-          # build on its own. Checks everything, not just src/: examples and
-          # docs generators are code users copy from.
-          pip install "ruff>=0.17,<0.18"
-          ruff check .
-
-      - name: Code formatting with ruff
-        run: ruff format --check .
-
-      - name: Check statement order
-        run: |
-          pip install ssort
-          ssort --check --diff .
+  static:
+    uses: max-models/template-python/.github/workflows/shared_static_analysis.yml@devel
 
   # The one JavaScript package in the repo. Its formatting had drifted for
   # want of a gate, and `no-unused-vars` catches the class of mistake that let
@@ -83,7 +51,3 @@ jobs:
 
       - name: Test
         run: npm test
-
-  # pylint and prospector were evaluated and dropped rather than left running
-  # with `|| true`: an advisory job nobody can fail is noise, and ruff already
-  # covers the rules this project enforces.

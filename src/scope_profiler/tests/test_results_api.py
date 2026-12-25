@@ -200,6 +200,37 @@ def test_summary_recursive_total_sums_outermost_calls_per_rank():
     assert fib["total"] == pytest.approx((30 + 10 + 80) * 1e-9)
     # Rank totals are 40 and 80 around a mean of 60.
     assert fib["imbalance"] == pytest.approx(100.0 / 3)
+    # The calls are 30, 10, 10, 80 and 10 ns around a mean of 28 ns.
+    assert fib["call_spread"] == pytest.approx((80.0 / 28.0 - 1) * 100)
+
+
+def test_imbalance_follows_rank_totals_and_call_spread_the_calls():
+    """Even rank totals do not hide a first, much slower call (#399)."""
+    results = ProfilingResults(
+        {
+            "pusher": MPIRegion(
+                "pusher",
+                {
+                    # One slow call on rank 0, ten short ones on rank 1: the
+                    # rank totals are equal, the calls are not.
+                    0: Region(np.array([0]), np.array([1_000])),
+                    1: Region(
+                        np.arange(10) * 100,
+                        np.arange(10) * 100 + 100,
+                    ),
+                },
+            ),
+        },
+    )
+
+    from scope_profiler.summary import region_rows
+
+    row = region_rows(results)[0]
+
+    assert row["imbalance"] == pytest.approx(0.0)
+    # Calls of 1000 ns and ten of 100 ns: mean 2000 / 11 ns, longest 1000 ns.
+    assert row["call_spread"] == pytest.approx((1000.0 / (2000.0 / 11) - 1) * 100)
+    assert row["max"] == pytest.approx(1000e-9)
 
 
 def test_summary_pools_same_named_regions_by_call_path(capsys):
@@ -425,6 +456,9 @@ def test_mpi_region_aggregates_over_ranks(sample_file):
     assert solve.p95_duration == pytest.approx(4.0)
     assert solve.rank_imbalance == pytest.approx(8.0 / 6.5)
     assert solve.rank_imbalance_pct == pytest.approx((8.0 / 6.5 - 1) * 100)
+    # Calls 2, 3, 4 and 4 s around a mean of 3.25 s.
+    assert solve.call_spread == pytest.approx(4.0 / 3.25)
+    assert solve.call_spread_pct == pytest.approx((4.0 / 3.25 - 1) * 100)
 
 
 def test_mpi_region_unknown_rank_lists_available(sample_file):
@@ -463,6 +497,7 @@ def test_reader_summary(sample_file):
     assert summary[1]["total_duration"] == pytest.approx(13.0)
     assert summary[1]["p95"] == pytest.approx(4.0)
     assert summary[1]["imbalance"] == pytest.approx((8.0 / 6.5 - 1) * 100)
+    assert summary[1]["call_spread"] == pytest.approx(4.0 / 3.25)
 
     # Filters use the same regex semantics as get_regions().
     assert [row["name"] for row in results.summary(include="sol")] == ["solve"]

@@ -4,9 +4,9 @@ title: API reference
 
 import { Autodoc } from 'starlight-pydocs/components';
 
-> **Install for this page:** `pip install "scope-profiler[pproc]"` covers the
+> **Install for this page:** `uv pip install "scope-profiler[pproc]"` covers the
 > complete reference. The core profiling and file APIs need only
-> `pip install scope-profiler`; plotting/DataFrames need `pproc`, and LIKWID
+> `uv pip install scope-profiler`; plotting/DataFrames need `pproc`, and LIKWID
 > collection needs `scope-profiler[likwid]` plus a system LIKWID installation.
 
 This page walks through the public API by task. Every module, with all its members, is
@@ -51,9 +51,13 @@ for i in range(num_steps):
 default); `sort` is a column (`"total"`, `"mean"`, `"min"`, `"max"`,
 `"num_calls"`), `"name"`, or `None` for definition order. To format the
 output yourself, `sp.current_timings(regions)` returns the same numbers as a
-dict mapping each region to `num_calls`, `total`, `mean`, `min` and `max` (in
-seconds). Both read this rank's buffers only and leave out calls that are
-still open.
+dict mapping each region to `num_calls`, `total`, `mean`, `min`, `max` and
+`exclusive` (in seconds). Both read this rank's buffers only and leave out
+calls that are still open. `exclusive` is a region's own time, without the
+regions called inside it: the exclusive times add up to the time in profiled
+regions, so a live view can stack them into a breakdown of each step. With
+`aggregation_mode=True` it is kept as the calls end and a read costs the same
+however long the run; otherwise it is rebuilt from the calls buffered so far.
 
 ### Library instrumentation that is off by default
 
@@ -71,9 +75,11 @@ and `scope-profiler tags` lists the tags of the installed packages; a library
 makes its tags discoverable there with a `scope_profiler.opt_in_tags` entry
 point (see the [CLI reference](/scope-profiler/reference/cli/#scope-profiler-tags)).
 
-Test suites reset the profiler between tests with `sp.reset()`, which keeps
-the instrumentation (decorated functions and `define_region` definitions)
-so that it records again after the next `setup()`.
+`sp.reset()` forgets the configuration and everything recorded but keeps the
+instrumentation (decorated functions and `define_region` definitions), so that
+it records again after the next `setup()`. A `session()` does this itself when
+its block exits, keeping only `last_results()`; test suites call it between
+tests, and code that uses `setup()` and `finalize()` calls it to stop recording.
 `scope_profiler.testing` checks a library's tag in one test:
 `assert_opt_in_tag("mylib", run=fn, expected={"mylib.solve"})` asserts that the
 regions are off by default, recorded with `enable_tags=["mylib"]` and `["*"]`,
@@ -259,6 +265,10 @@ Reading what the C and Fortran region APIs write - they share one format; see
 ### MPI call wrappers
 
 <Autodoc name="scope_profiler.mpi_wrappers" headingLevel={4} />
+
+### Collective wait regions
+
+<Autodoc name="scope_profiler.profile_manager.CollectiveRegion" headingLevel={4} />
 
 ### Call stack reconstruction
 

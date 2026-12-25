@@ -1,5 +1,146 @@
 # Changelog
 
+## Unreleased
+
+## 0.10.0 - 2026-12-25
+
+### Changed
+
+- A `session()` turns profiling off when its block exits: the manager is left as `reset()`
+  leaves it, with `is_active()` False and instrumented code calling straight through until the
+  next `setup()` or `session()`, instead of recording at full cost into buffers that were never
+  written. `run.results` and `last_results()` are kept. `setup()`/`finalize()` used directly
+  still keep recording after `finalize()`.
+- The docs, docstrings and error messages install with uv (`uv add`, `uv pip install`,
+  `uv sync --extra dev` in a clone), and `make docs-install` works in an environment without pip.
+- The budgets for writing and reading a profile are in CPU time, so a slow disk no longer fails
+  them, and a new test compares the writer with plain h5py and fails when it is twice as slow.
+- The titles of the scripts in `examples/` have at most four words; the detail is in the description.
+
+### Added
+
+- One HDF5 file for an MPI C++ run, with no `import-native`: `sp::mpi::finalize(comm)` in
+  `scope_profiler_mpi.hpp` gathers every rank's regions to rank 0, which writes `<prefix>.h5`
+  in the multi-rank layout of a Python MPI run. With `SCOPE_PROFILER_NATIVE_PREFIX` the program
+  needs no `sp_init()` either. The C halves are `sp_profiler_finalize_to_buffer()` and
+  `sp_write_merged_profile()`; a build without HDF5 keeps writing one file per rank.
+
+- Native regions are collected by themselves. The C/C++ default context starts on its first
+  region when `SCOPE_PROFILER_NATIVE_PREFIX` is set (rank from `SCOPE_PROFILER_NATIVE_RANK` or
+  the MPI launcher) and writes at exit, so a program needs no `sp_init()`. A Python run sets it
+  at `setup()` and calls the new `sp_handoff()` of every loaded library at `finalize()`, so a
+  Python application calling instrumented C or C++ code (ctypes, pybind11, nanobind) gets one
+  file with both languages without `sp_init()`, `sp_finalize()`, `native_traces=` or
+  `scope-profiler import-native`. `setup(native_regions=False)` turns it off.
+
+- `scope_profiler.system_monitor.SystemMonitor`: the machine's CPU (total and per core), this
+  process's CPU and memory, the system memory and the load of an NVIDIA GPU (NVML) or the MLX
+  memory on Apple silicon in one `sample()`, for a live dashboard or a log; the `system-monitor`
+  and `nvml` extras bring psutil and nvidia-ml-py, and each reading is optional. picnic's GUI
+  system panel uses it.
+
+- `call_spread` separates the spread of a region's calls from the load
+  imbalance of the ranks: the longest call over the mean call, as a
+  percentage (`MPIRegion.call_spread`/`call_spread_pct`, the `call spread [%]`
+  column of `inspect`/`report`, `--sort call_spread`, `diff --metric
+  call_spread` and the `call_spread`/`call_spread_pct` keys of
+  `results.summary()`). The existing `imbalance` column keeps its documented
+  MPI meaning - the slowest rank's total over the mean rank total - so a
+  first, much slower call or calls of different sizes no longer reads as a
+  straggler rank (#399).
+
+- Each rank's placement is recorded in the profile: CPU affinity
+  (`os.sched_getaffinity`), the NUMA node(s) of those CPUs and how many the
+  host has, and the host name at `metadata_detail="full"` (a minimal run keeps
+  a host index, since it names no machine). `inspect` groups the ranks by host
+  and NUMA node and warns when the ranks of one host sit on fewer NUMA nodes
+  than it has while others are idle, or when several ranks share a CPU; the
+  records are `results.rank_placement`. The node count now comes from the same
+  single collective that gathers the placement (#400).
+
+- `region(..., collective=comm)` splits the wait before an MPI collective
+  from the collective itself: entering the region first calls
+  `comm.Barrier()` inside a region named `<name>.wait`, then times the body as
+  `<name>`, so `inspect` shows the time a rank spent waiting for the slowest
+  one next to the work. Opt-in and off by default, because the extra barrier
+  is a synchronisation the program would not otherwise do; a
+  `ProfiledMPIComm` is unwrapped so the barrier is not recorded twice, and it
+  composes with `work=`. The MPI guide has an example (#401).
+
+- `session(..., reuse_active=True)` joins a run that is already set up and not finalized (for
+  example under `scope-profiler run`) instead of raising; the joined block records into that
+  run and leaves its finalization to it. Without such a run it is an ordinary session.
+- Tests of a downstream app instrumented like GVEC (`tests/test_downstream_app.py`, and
+  `tests/check_downstream_mpi.py` on three ranks in the MPI job): repeated, failing and joined
+  runs, `scope-profiler run`, threads and a Fortran kernel in the same process.
+
+- `work=` and `work_unit=` on `sp.profile` (a number, or a callable of the decorated
+  function's arguments) and on `sp.region` (a number), also through `sp.library`: only that
+  region's calls report the work, and only when they are recorded, so a library can declare it
+  at no cost while its opt-in tag is off; in `aggregation_mode` it is skipped instead of
+  raising.
+- `scope-profiler site init` scaffolds a code's Profiling section: `profiling/profiling.yaml`,
+  `profiling/fetch_data.sh`, an example case and its jobs case file, the generated directories
+  in `docs/.gitignore` and a `profiling` Makefile target, without overwriting a file; it prints
+  the sidebar, workflow, npm and Python snippets it cannot edit safely.
+- Facts about a run as columns of a catalogue's runs table: a run's `info` in the manifest, the
+  `info` of a profiling job's launch (`[[launch]] info = {...}`, with `{ntasks}`, `{nodes}`,
+  `{launch_id}` and `{label}` filled in), and with a case's `columns` the keys picked from
+  these and from the `run_metadata.json` the program wrote (`application_metadata`), which is
+  published only for the keys listed. Unlike a launch's `metadata`, `info` does not name the run.
+- `scope-profiler import-native --work-unit PATTERN=UNIT` (repeatable, fnmatch on region
+  names, the first match wins) gives the work `sp_work()` reported in native regions a unit,
+  the same `work_unit` the Python API writes; with `--merge` only the imported regions get it.
+- A catalogue case whose `executions` pattern matches nothing yet (a profiling case before its
+  first upload) gets a page saying it has no runs yet, with its description, tags and code,
+  listed as such on the index; `site --check` warns instead of failing. A `runs` path that
+  matches nothing is still an error.
+
+- Hot loops in C and C++: detail levels (`SP_PROFILE_SCOPE_L(3, ...)`, compiled out above
+  `SP_PROFILE_LEVEL`, default 1), opt-in tags (`SP_PROFILE_SCOPE_TAG`, `sp_region_tagged`,
+  `sp_enable_tag`, and `SCOPE_PROFILER_ENABLE_TAGS` as for Python), one region on or off
+  (`sp_set_region_enabled`), pauses (`sp::Pause`, `SP_PROFILE_PAUSE()`, `sp_pause`/`sp_resume`)
+  and timeline sampling (`sp_set_region_sampling`: one call in n kept as an event, or none, with
+  exact statistics for every call). A switched-off region costs about 1 ns and reads no clock.
+- The C++ macros look a region up once per call site and profiler instead of on every pass
+  (158 ns to about 45 ns per scope with 50 regions registered); `SP_PROFILE_SCOPE_DYNAMIC` keeps
+  the lookup for names built at run time.
+- Native regions are timed with the CPU's cycle counter where it is invariant (x86-64,
+  AArch64) and converted to the OS clock on output (about 35 ns per begin/end pair instead of
+  65 ns); `SCOPE_PROFILER_NATIVE_CLOCK=os` or `SP_NO_TSC` keeps the OS clock.
+- The native profiler measures its own cost per begin/end pair and stores it
+  (`profiler_overhead_ns`); `inspect` estimates the profiler's share of the run and flags
+  regions too short or too frequent to time accurately.
+- Trace format version 4 (C API) adds each region's tag, exact statistics and that cost;
+  versions 1 to 3 stay readable. HDF5 files gain an optional `call_counts` column for regions
+  that kept fewer events than calls, and the C HDF5 output stores region tags.
+
+- Thread-safe native profiling, for regions inside OpenMP loops and on any thread: the C and
+  C++ APIs record every thread into its own lane without a lock (pthreads, `std::thread`,
+  OpenMP), and the Fortran module does the same for OpenMP threads (`threadprivate` lanes, a
+  critical section only for registration). Trace format version 5 and the C HDF5 output carry
+  a thread table and the thread of each call, which the import turns into
+  `results.threads` and the regions' `thread_ids`, so load imbalance across threads shows per
+  region. New calls: `sp_set_thread_name`, `sp_thread_index` (C and Fortran),
+  `sp_profiler_num_threads` and `sp_num_threads`. Pauses are per thread, the line sampler
+  samples every thread, and the Fortran module now writes the exact statistics of each region.
+  `ThreadInfo.cpu_time` is None where the CPU time is unknown.
+
+- `current_timings` also returns each region's `exclusive` time (its own, without the regions
+  called inside it), so a live view can stack the regions into a breakdown of each step. In
+  `aggregation_mode` it comes from the running aggregates at a constant cost per read;
+  otherwise it is rebuilt from the buffered calls, and is None where they do not nest.
+
+### Fixed
+
+- The `profiling/fetch_data.sh` that `scope-profiler site init` writes no longer fails without
+  network and no longer deletes the runs fetched before: it warns and keeps them, so the docs
+  still build. The `profiling` Makefile target is now phony; next to the folder `profiling/`,
+  `make profiling` said "up to date" and did nothing.
+- The TUI's LIKWID view shows one column per CPU; it had exchanged the counters and the CPUs.
+- Line samples resolved with `llvm-symbolizer` name the source line; they had its column.
+- The speedup, weak-scaling and efficiency plots accept `ranks` as a single number, as documented.
+
 ## 0.9.0 - 2026-12-01
 ### Added
 

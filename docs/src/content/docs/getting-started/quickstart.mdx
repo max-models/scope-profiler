@@ -6,7 +6,7 @@ import { Code } from '@astrojs/starlight/components';
 import quickstartOverview from '../../../generated/quickstart-overview.txt?raw';
 import quickstartComplete from '../../../generated/quickstart-complete.txt?raw';
 
-> **Install for this page:** `pip install "scope-profiler[pproc]"`. The base
+> **Install for this page:** `uv pip install "scope-profiler[pproc]"`. The base
 > install is sufficient through the text summary; `pproc` adds the plotted
 > example in step 4.
 
@@ -143,6 +143,18 @@ Output:
 
 The same table is available from `ProfilingResults.print_summary()` and from
 `scope-profiler inspect`; pass `verbose=False` to `finalize()` to suppress it.
+
+The session is the profiling window: after the block, profiling is off again
+(`ProfileManager.is_active()` is False) and instrumented code calls straight
+through until the next `session()` or `setup()`; only `run.results` and
+`ProfileManager.last_results()` are kept. A run set up with `setup()` and
+`finalize()` keeps recording after `finalize()`, which can be a checkpoint;
+`sp.reset()` turns it off.
+
+Code that profiles a block itself, but may also run inside a profiling run that
+is already going (for example under `scope-profiler run`), passes
+`reuse_active=True`: the session then joins that run instead of raising, and
+leaves its setup, finalization and file to it.
 
 ## 5. Inspect the data
 
