@@ -1,12 +1,35 @@
 name: Test Plotly package
 on:
+  # any base and any file: the job below looks at the paths, so that the final check always reports
   pull_request:
-    paths: ["packages/plotly/**", ".github/workflows/testing-plotly.yml"]
   push:
     branches: [main]
     paths: ["packages/plotly/**", ".github/workflows/testing-plotly.yml"]
 jobs:
+  # Tells whether a pull request touches the files this workflow is for; other events always run.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit and its parents: HEAD^1 is the base branch
+
+      - name: Compare with the base branch
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=true
+          if [ "$EVENT" = pull_request ] && git diff --quiet HEAD^1 HEAD -- packages/plotly .github/workflows/testing-plotly.yml; then
+            run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -30,3 +53,20 @@ jobs:
         with:
           name: plotly-browser-results
           path: packages/plotly/test-results
+
+  # The one check that a PR into devel requires: it fails unless every job above passed.
+  plotly-ok:
+    if: always()
+    needs: [changes, test]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          MAY_SKIP: "test"
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
+            .value.result == "success"
+            or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null

@@ -742,3 +742,20 @@ jobs:
       # test_storage_size.py carries no marker and runs in the ordinary suite.
       - name: Measure per-call, write and read overhead
         run: pytest -s -m overhead
+
+  # The one check that a PR into devel requires: it fails unless every job above passed.
+  tests-ok:
+    if: always()
+    needs: [python-compatibility, macos, package, cmake-package, coverage, pytest, likwid-smoke, likwid-examples, fortran, c, mpi, overhead]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          MAY_SKIP: ""
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
+            .value.result == "success"
+            or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
