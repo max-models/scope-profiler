@@ -101,5 +101,8 @@ def test_parallel_test_runs_are_refused(pytester, tmp_path):
         "def pytest_addoption(parser):\n"
         "    parser.addoption('--numprocesses', dest='numprocesses', type=int)\n",
     )
-    result = pytester.runpytest_inprocess("--scope-profile", "--numprocesses=2")
+    # without the real plugin, whose option of the same name would clash
+    result = pytester.runpytest_inprocess(
+        "-p", "no:xdist", "--scope-profile", "--numprocesses=2"
+    )
     result.stderr.fnmatch_lines(["*does not support pytest-xdist yet*"])

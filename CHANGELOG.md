@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- CI: a pull request into `devel` runs the tests on Python 3.12 and 3.14, in parallel. The other
+  Pythons, macOS and the coverage run every night on `devel` and on pull requests into `main`. A
+  failure of the nightly run opens an issue.
+
 ## 0.10.0 - 2026-12-25
 
 ### Changed

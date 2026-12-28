@@ -1,27 +1,45 @@
 name: Testing
 
+# A pull request into devel and a push to devel run each kind of test once: the suite on 3.12 and 3.14,
+# the container jobs on 3.12. A pull request into main and the nightly run of devel run everything:
+# every Python, macOS, both interpreters of the container and the coverage with its floor.
+
 on:
   push:
     branches: [main, devel]
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  schedule:
+    - cron: "33 2 * * *" # does nothing if devel did not change
+  workflow_dispatch: # everything, on any branch
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
+  plan:
+    permissions:
+      actions: read
+      contents: read
+    uses: max-models/template-python/.github/workflows/shared_plan.yml@devel
+
   # The feature-complete container jobs below exercise the expensive MPI,
   # parallel-HDF5 and LIKWID paths on the two interpreters baked into the
   # image. This job makes the ordinary suite a compatibility gate on every
   # other Python version advertised in pyproject.toml.
   python-compatibility:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     name: Test Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.plan.outputs.level == 'light' && '["3.14"]' || '["3.10", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,12 +59,17 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install ".[dev]"
 
       - name: Run test suite
-        run: python -m pytest . --durations=25
+        # the time limits of the report are tested with nothing else running
+        run: |
+          python -m pytest . -n auto --durations=25 --ignore=src/scope_profiler/tests/test_report_performance.py
+          python -m pytest src/scope_profiler/tests/test_report_performance.py
 
   # One native runner catches path, subprocess, clock and plotting assumptions
   # that are invisible on Linux. Hardware-specific modes remain covered by
   # their dedicated Linux jobs; pytest reports their skips explicitly.
   macos:
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     name: Test macOS (Python 3.13)
     runs-on: macos-15
     steps:
@@ -69,11 +92,13 @@ jobs:
         run: python -m pytest . --durations=25 -m "not needs_mpi and not likwid and not gpu and not overhead"
 
   package:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     name: Build and smoke-test wheel (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.plan.outputs.level == 'light' && '["3.10"]' || '["3.10", "3.11", "3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -101,6 +126,8 @@ jobs:
           "$RUNNER_TEMP/scope-profiler-wheel/bin/python" -m scope_profiler --version
 
   cmake-package:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     name: Smoke-test CMake package from sdist
     runs-on: ubuntu-latest
     steps:
@@ -225,6 +252,8 @@ jobs:
           PY
 
   coverage:
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     name: Test coverage (floor enforced)
     runs-on: ubuntu-latest
     permissions:
@@ -295,6 +324,8 @@ jobs:
           retention-days: 14
 
   pytest:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -305,11 +336,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -336,7 +363,8 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest .
+          pytest . -n auto --ignore=src/scope_profiler/tests/test_report_performance.py
+          pytest src/scope_profiler/tests/test_report_performance.py
 
       - name: Test postprocessing
         run: |
@@ -392,6 +420,8 @@ jobs:
             --metric calls --max-regression 5
 
   likwid-smoke:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -407,11 +437,7 @@ jobs:
       options: --privileged -v /lib/modules:/lib/modules:ro
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
     # Container jobs run as root, and Open MPI refuses to launch as root
     # without an explicit opt-in. Fine in this throwaway CI container.
     env:
@@ -442,6 +468,8 @@ jobs:
           likwid-mpirun -n 1 -g FLOPS_SP -mpi openmpi -stats -marker python3 src/scope_profiler/tests/pylikwid_readme.py
 
   likwid-examples:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -453,11 +481,7 @@ jobs:
       options: --privileged -v /lib/modules:/lib/modules:ro
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
     # Container jobs run as root, and Open MPI refuses to launch as root
     # without an explicit opt-in. Fine in this throwaway CI container.
     env:
@@ -494,6 +518,8 @@ jobs:
           likwid-perfctr -C 0 -g FLOPS_DP -m python3 examples/ex_likwid.py
 
   fortran:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -504,11 +530,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -539,6 +561,8 @@ jobs:
           make -C examples/fortran run-mixed
 
   c:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -549,11 +573,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -607,6 +627,8 @@ jobs:
           test -f c_example_h5_build/standalone_rank00000.h5
 
   mpi:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
       packages: read
@@ -617,11 +639,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       matrix:
-        include:
-          - python-version: "3.11"
-            venv: /opt/venvs/py311
-          - python-version: "3.12"
-            venv: /opt/venvs/py312
+        include: ${{ fromJSON(needs.plan.outputs.level == 'light' && '[{"python-version":"3.12", "venv":"/opt/venvs/py312"}]' || '[{"python-version":"3.11", "venv":"/opt/venvs/py311"}, {"python-version":"3.12", "venv":"/opt/venvs/py312"}]') }}
     # Container jobs run as root, and Open MPI refuses to launch as root
     # without an explicit opt-in. Fine in this throwaway CI container.
     env:
@@ -699,6 +717,8 @@ jobs:
             "$RUNNER_TEMP/parallel-profiling-${{ matrix.python-version }}.h5"
 
   overhead:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     name: Per-call profiling overhead
     runs-on: ubuntu-latest
     permissions:
@@ -746,16 +766,27 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [python-compatibility, macos, package, cmake-package, coverage, pytest, likwid-smoke, likwid-examples, fortran, c, mpi, overhead]
+    needs: [plan, python-compatibility, macos, package, cmake-package, coverage, pytest, likwid-smoke, likwid-examples, fortran, c, mpi, overhead]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          MAY_SKIP: ""
+          MAY_SKIP: ${{ needs.plan.outputs.level == 'none' && 'python-compatibility macos package cmake-package coverage pytest likwid-smoke likwid-examples fortran c mpi overhead' || needs.plan.outputs.level == 'light' && 'macos coverage' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the full tests of devel fail, closed when they pass again.
+  report:
+    if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
+    needs: [plan, python-compatibility, macos, package, cmake-package, coverage, pytest, likwid-smoke, likwid-examples, fortran, c, mpi, overhead]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}
