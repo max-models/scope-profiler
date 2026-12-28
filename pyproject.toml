@@ -135,6 +135,7 @@ optional-dependencies.test = [
   # trip (src/scope_profiler/tests/unit/test_*_properties.py, test_h5_*.py).
   "hypothesis",
   "pytest",
+  "pytest-xdist",
 ]
 
 optional-dependencies.tui = [

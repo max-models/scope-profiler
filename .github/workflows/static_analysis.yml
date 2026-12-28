@@ -1,6 +1,6 @@
 name: Static analysis
 
-# One job per pre-commit hook, plus the type checks and the README check: see
+# One job for the pre-commit hooks, plus the type checks and the README check: see
 # shared_static_analysis.yml in the Python template of max-models.
 
 on:
