@@ -61,7 +61,7 @@ jobs:
       - name: Run test suite
         # the time limits of the report are tested with nothing else running
         run: |
-          python -m pytest . -n auto --durations=25 --ignore=src/scope_profiler/tests/test_report_performance.py
+          python -m pytest . -n logical --durations=25 --ignore=src/scope_profiler/tests/test_report_performance.py
           python -m pytest src/scope_profiler/tests/test_report_performance.py
 
   # One native runner catches path, subprocess, clock and plotting assumptions
@@ -363,7 +363,7 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest . -n auto --ignore=src/scope_profiler/tests/test_report_performance.py
+          pytest . -n logical --ignore=src/scope_profiler/tests/test_report_performance.py
           pytest src/scope_profiler/tests/test_report_performance.py
 
       - name: Test postprocessing
