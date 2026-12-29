@@ -657,3 +657,65 @@ def test_session_rejects_an_unknown_setting():
     with pytest.raises(TypeError, match="Unknown profiling setting"):
         with ProfileManager.session(file_pth="run.h5"):
             pass
+
+
+def _run_python(code):
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+
+
+def test_import_leaves_the_readers_and_their_modules_unloaded():
+    _run_python(
+        "import sys, numpy\n"
+        "before = set(sys.modules)\n"
+        "import scope_profiler\n"
+        "loaded = set(sys.modules) - before\n"
+        "late = {'h5py', 'json', 'socket', 'subprocess', 'tempfile', 'tomllib'}\n"
+        "late |= {'scope_profiler.' + name for name in scope_profiler._LAZY.values()}\n"
+        "assert not loaded & late, loaded & late\n"
+    )
+
+
+def test_functions_named_like_a_submodule_survive_the_late_imports():
+    # `region`, `metadata` and `library` are functions and submodules: a submodule
+    # first imported by a late name would take the place of the function
+    _run_python(
+        "import importlib, types\n"
+        "import scope_profiler as sp\n"
+        "for module in sorted(set(sp._LAZY.values())):\n"
+        "    try:\n"
+        "        importlib.import_module('scope_profiler.' + module)\n"
+        "    except ModuleNotFoundError as error:\n"
+        "        assert not error.name.startswith('scope_profiler'), error\n"
+        "for name in sp.__all__:\n"
+        "    assert not isinstance(vars(sp).get(name), types.ModuleType), name\n"
+    )
+
+
+def test_late_names_are_exported_and_resolve():
+    import scope_profiler as sp
+
+    assert set(sp._LAZY) <= set(sp.__all__)
+    for name, module in sp._LAZY.items():
+        if module not in ("plotting_scripts", "html_report"):  # optional packages
+            assert getattr(sp, name).__name__ == name
+
+
+def test_a_decorator_does_not_collect_the_metadata_of_a_run():
+    _run_python(
+        "import sys\n"
+        "import scope_profiler as sp\n"
+        "@sp.profile('f')\n"
+        "def f(): return 1\n"
+        "assert f() == 1\n"
+        "config = sp.ProfileManager.get_config()\n"
+        "assert config._metadata is None\n"
+        "assert 'subprocess' not in sys.modules\n"
+        "assert config.metadata is config.metadata\n"
+    )
+
+
+def test_setup_collects_the_metadata_at_the_start_of_the_run():
+    ProfileManager.setup(deactivate_file_output=True)
+    config = ProfileManager.get_config()
+    assert config._metadata["start_time_ns"] == config.start_time_ns
+    assert config._metadata["timestamp"]

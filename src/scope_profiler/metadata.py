@@ -8,11 +8,8 @@ gathers from every rank.
 """
 
 import ctypes
-import getpass
 import os
 import platform
-import socket
-import subprocess
 from datetime import datetime, timezone
 
 MetadataValue = str | int | list[str]
@@ -96,6 +93,9 @@ def _detect_chip_information() -> str:
     macOS (just ``arm``), so the model name is read from the platform's own
     source first and only then falls back to what ``platform`` reports.
     """
+
+    import subprocess
+
     system = platform.system()
 
     if system == "Linux":
@@ -167,6 +167,9 @@ def count_nodes(comm) -> int:
     same count back. One small ``allgather`` of host names, run once per
     run, never per event.
     """
+
+    import socket
+
     return len(set(comm.allgather(socket.gethostname())))
 
 
@@ -209,6 +212,10 @@ def collect_metadata(
         upper-case names (``PATH``, ``SLURM_JOB_ID``, ...) and are only
         present when set.
     """
+
+    import getpass
+    import socket
+
     check_metadata_detail(detail)
     from importlib.metadata import PackageNotFoundError, version
 
