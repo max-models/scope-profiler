@@ -9,6 +9,7 @@ so it runs anywhere.
 import builtins
 import json
 import os
+import shutil
 import subprocess
 from unittest import mock
 
@@ -612,7 +613,7 @@ def test_search_dirs_come_from_the_likwid_module(tmp_path, monkeypatch):
     """The lib directory of a loaded LIKWID module is where we look first."""
     lib = tmp_path / "lib"
     lib.mkdir()
-    monkeypatch.setattr(profile_config_module.shutil, "which", lambda _: None)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
     with mock.patch.dict(os.environ, {"LIKWID_HOME": str(tmp_path)}, clear=True):
         assert str(lib) in _liblikwid_search_dirs()
 
@@ -624,7 +625,7 @@ def test_search_dirs_fall_back_to_likwid_perfctr(tmp_path, monkeypatch):
     perfctr = tmp_path / "bin" / "likwid-perfctr"
     perfctr.touch()
     monkeypatch.setattr(
-        profile_config_module.shutil,
+        shutil,
         "which",
         lambda name: str(perfctr) if name == "likwid-perfctr" else None,
     )
@@ -634,7 +635,7 @@ def test_search_dirs_fall_back_to_likwid_perfctr(tmp_path, monkeypatch):
 
 def test_search_dirs_skip_paths_that_do_not_exist(monkeypatch):
     """Stale variables pointing nowhere must not become search entries."""
-    monkeypatch.setattr(profile_config_module.shutil, "which", lambda _: None)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
     with mock.patch.dict(
         os.environ,
         {"LIKWID_HOME": "/nonexistent/likwid"},

@@ -10,38 +10,13 @@ from scope_profiler.call_stack import (
     call_stack_children,
     call_stack_roots,
 )
-from scope_profiler.h5reader import CorruptProfileError, read_h5, read_h5_summary
-from scope_profiler.json_export import (
-    JSONProfileError,
-    export_json,
-    read_json,
-    write_json,
-)
 from scope_profiler.library import LibraryProfiler, library
-from scope_profiler.likwid_data import LikwidRegionResult
-from scope_profiler.mpi_region import MPIRegion
-from scope_profiler.mpi_wrappers import (
-    MPIRegionMetadata,
-    ProfiledMPIComm,
-    ProfiledMPIRequest,
-    format_mpi_region,
-    message_nbytes,
-    parse_mpi_region,
-    profile_mpi4py,
-    profile_mpi_comm,
-)
 from scope_profiler.perf_events import PerfEventError, PerfEventTotals
 from scope_profiler.profile_config import (
     GPUOptions,
     HDF5Options,
     MemrayOptions,
     ProfilingOptions,
-)
-from scope_profiler.profile_io import (
-    load,
-    read_profile,
-    sniff_profile_format,
-    write_profile,
 )
 from scope_profiler.profile_manager import (
     CollectiveRegion,
@@ -50,8 +25,10 @@ from scope_profiler.profile_manager import (
     RegionFactory,
     RegionHandle,
 )
+
+# `region`, `metadata` and `library` are also submodules: importing one later would
+# replace the function of that name below, so they are loaded here, not on first use.
 from scope_profiler.region import EventDataUnavailableError, Region
-from scope_profiler.results import ProfilingResults, merge_results
 
 #: Module-level spellings of the instrumentation API, so the common calls
 #: need no class name::
@@ -91,15 +68,34 @@ setup = ProfileManager.setup
 setup_from_env = ProfileManager.setup_from_env
 run = ProfileManager.run
 
-# Keep these imports visible to language servers without importing the optional
-# plotting/reporting dependencies at runtime.  Dynamic module attributes are
-# otherwise invisible to hover, completion, and static type checkers.
+# Loaded on first use (`_LAZY`): recording needs none of the readers, exporters, MPI
+# wrappers and plots, and they were half of the import time. The imports below keep
+# them visible to hover, completion, and static type checkers.
 if TYPE_CHECKING:
     __version__: str
 
     from scope_profiler.chrome_trace_export import export_chrome_trace
+    from scope_profiler.h5reader import CorruptProfileError, read_h5, read_h5_summary
     from scope_profiler.html_report import create_html_report
     from scope_profiler.inspection import collect_file_metadata, inspect_file
+    from scope_profiler.json_export import (
+        JSONProfileError,
+        export_json,
+        read_json,
+        write_json,
+    )
+    from scope_profiler.likwid_data import LikwidRegionResult
+    from scope_profiler.mpi_region import MPIRegion
+    from scope_profiler.mpi_wrappers import (
+        MPIRegionMetadata,
+        ProfiledMPIComm,
+        ProfiledMPIRequest,
+        format_mpi_region,
+        message_nbytes,
+        parse_mpi_region,
+        profile_mpi4py,
+        profile_mpi_comm,
+    )
     from scope_profiler.plotting_scripts import (
         collect_region_statistics,
         collect_roofline_points,
@@ -124,6 +120,13 @@ if TYPE_CHECKING:
         load_prof,
         to_pstats,
     )
+    from scope_profiler.profile_io import (
+        load,
+        read_profile,
+        sniff_profile_format,
+        write_profile,
+    )
+    from scope_profiler.results import ProfilingResults, merge_results
     from scope_profiler.speedscope_export import export_speedscope
 
 __all__ = [
@@ -223,8 +226,81 @@ __all__ = [
 ]
 
 
+#: Module of each name that is loaded on first use.
+_LAZY = {
+    name: module
+    for module, names in {
+        "chrome_trace_export": ("export_chrome_trace",),
+        "h5reader": (
+            "CorruptProfileError",
+            "read_h5",
+            "read_h5_summary",
+        ),
+        "html_report": ("create_html_report",),
+        "inspection": (
+            "collect_file_metadata",
+            "inspect_file",
+        ),
+        "json_export": (
+            "JSONProfileError",
+            "export_json",
+            "read_json",
+            "write_json",
+        ),
+        "likwid_data": ("LikwidRegionResult",),
+        "mpi_region": ("MPIRegion",),
+        "mpi_wrappers": (
+            "MPIRegionMetadata",
+            "ProfiledMPIComm",
+            "ProfiledMPIRequest",
+            "format_mpi_region",
+            "message_nbytes",
+            "parse_mpi_region",
+            "profile_mpi4py",
+            "profile_mpi_comm",
+        ),
+        "plotting_scripts": (
+            "collect_region_statistics",
+            "collect_roofline_points",
+            "plot_duration_timeseries",
+            "plot_durations",
+            "plot_flame",
+            "plot_flame_chart",
+            "plot_flame_graph",
+            "plot_gantt",
+            "plot_perf_events",
+            "plot_rank_heatmap",
+            "plot_roofline",
+            "plot_scaling_efficiency",
+            "plot_speedup",
+            "plot_weak_scaling",
+            "plot_weak_scaling_efficiency",
+            "write_region_statistics_json",
+        ),
+        "prof_export": (
+            "export_flamegraph_svg",
+            "export_prof",
+            "load_prof",
+            "to_pstats",
+        ),
+        "profile_io": (
+            "load",
+            "read_profile",
+            "sniff_profile_format",
+            "write_profile",
+        ),
+        "results": (
+            "ProfilingResults",
+            "merge_results",
+        ),
+        "speedscope_export": ("export_speedscope",),
+    }.items()
+    for name in names
+}
+
+
 def __getattr__(name: str) -> Any:
-    """Load optional top-level helpers only when they are first used."""
+    """Load the names of `_LAZY` and the version only when they are first used."""
     if name == "__version__":
         # Looked up on first use: importlib.metadata is about half the cost of
         # ``import scope_profiler`` on top of NumPy.
@@ -234,59 +310,10 @@ def __getattr__(name: str) -> Any:
             return version("scope-profiler")
         except PackageNotFoundError:
             return "unknown"
-    if name in {
-        "collect_region_statistics",
-        "collect_roofline_points",
-        "plot_duration_timeseries",
-        "plot_durations",
-        "plot_flame",
-        "plot_flame_chart",
-        "plot_flame_graph",
-        "plot_gantt",
-        "plot_rank_heatmap",
-        "plot_roofline",
-        "plot_perf_events",
-        "plot_scaling_efficiency",
-        "plot_speedup",
-        "plot_weak_scaling",
-        "plot_weak_scaling_efficiency",
-        "write_region_statistics_json",
-    }:
-        from scope_profiler import plotting_scripts
+    if name in _LAZY:
+        from importlib import import_module
 
-        return getattr(plotting_scripts, name)
-    if name == "export_flamegraph_svg":
-        from scope_profiler.prof_export import export_flamegraph_svg
-
-        return export_flamegraph_svg
-    if name == "export_prof":
-        from scope_profiler.prof_export import export_prof
-
-        return export_prof
-    if name == "load_prof":
-        from scope_profiler.prof_export import load_prof
-
-        return load_prof
-    if name == "to_pstats":
-        from scope_profiler.prof_export import to_pstats
-
-        return to_pstats
-    if name == "export_chrome_trace":
-        from scope_profiler.chrome_trace_export import export_chrome_trace
-
-        return export_chrome_trace
-    if name == "export_speedscope":
-        from scope_profiler.speedscope_export import export_speedscope
-
-        return export_speedscope
-    if name in {"collect_file_metadata", "inspect_file"}:
-        from scope_profiler import inspection
-
-        return getattr(inspection, name)
-    if name == "create_html_report":
-        from scope_profiler.html_report import create_html_report
-
-        return create_html_report
+        return getattr(import_module(f"scope_profiler.{_LAZY[name]}"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

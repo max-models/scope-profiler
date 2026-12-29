@@ -6,9 +6,7 @@ import functools
 import inspect
 import linecache
 import os
-import runpy
 import site
-import subprocess
 import sys
 import sysconfig
 import threading
@@ -1407,6 +1405,9 @@ class ProfileManager:
         mpi_calls=False,
     ):
         """Run a command under ``scope-profiler run`` and return its result."""
+
+        import subprocess
+
         command = [os.fspath(value) for value in command]
         if command and (
             command[0] == sys.executable
@@ -1552,6 +1553,9 @@ class ProfileManager:
         entrypoint : str, optional
             Function name to use as the root region when recursively tracing.
         """
+
+        import runpy
+
         script_path = os.path.abspath(script_path)
         region_name = region_name or os.path.basename(script_path)
 
@@ -3379,6 +3383,7 @@ class ProfileManager:
             previous.stop_memory_profiling()
             if previous is not config:
                 previous.stop_native_collection()
+        config.collect_metadata()  # the run starts now
         cls._config = config  # Update the config
         cls._last_results = None
         cls._requested_output = None

@@ -1,18 +1,10 @@
 """Configuration for profiling managers."""
 
 import os
-import shutil
 from dataclasses import dataclass, fields
 from pathlib import Path
 from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict
-
-try:  # Python 3.11+
-    import tomllib as _tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as _tomllib  # type: ignore[no-redef]
-
-tomllib = _tomllib
 
 from scope_profiler.concurrency import ConcurrencyTracker
 from scope_profiler.metadata import check_metadata_detail, collect_metadata
@@ -485,6 +477,11 @@ def load_profiling_config(path: str | os.PathLike[str]) -> dict:
     Setting the same thing both ways is an error, not a silent precedence
     rule.
     """
+    try:  # Python 3.11+
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib  # type: ignore[no-redef]
+
     config_path = Path(path)
     try:
         with config_path.open("rb") as stream:
@@ -519,6 +516,9 @@ def _liblikwid_search_dirs() -> list:
     from the location of ``likwid-perfctr`` itself, which is on ``PATH``
     whenever the module is loaded.
     """
+
+    import shutil
+
     dirs = []
 
     for var in ("LIKWID_LIB", "LIKWID_HOME", "LIKWID_ROOT", "LIKWID_PREFIX"):
@@ -944,23 +944,10 @@ class ProfilingConfig:
             )
             self._memray_tracker.start()
 
-        # Environment metadata (hostname, OpenMP threads, versions, ...).
-        # Collected on every rank, but only rank 0's copy ends up persisted
-        # (see ProfileManager.finalize), so it is treated as global for the run.
-        self._metadata = collect_metadata(
-            mpi_size=self._size,
-            detail=self._metadata_detail,
-        )
-        # Persisted so post-processing can express timestamps relative to the
-        # start of the run rather than to the first region entry.
-        self._metadata["start_time_ns"] = self._start_time_ns
         # Only stored when set, so that "has a label" stays distinguishable
         # from "was labelled with the empty string" downstream.
         self._label = label or None
-        if self._label is not None:
-            self._metadata["label"] = self._label
-        if self._memory_profile_path is not None and self._metadata_detail == "full":
-            self._metadata["memory_profile_path"] = str(self._memory_profile_path)
+        self._metadata: dict | None = None  # see collect_metadata()
 
         self._pylikwid: Any = None
         # Aggregate nesting belongs to this configuration. Keeping it here
@@ -1275,4 +1262,32 @@ class ProfilingConfig:
     @property
     def metadata(self) -> dict:
         """Environment metadata collected on this rank (hostname, OpenMP threads, ...)."""
+        return self.collect_metadata()
+
+    def collect_metadata(self) -> dict:
+        """Gather the environment metadata, once; later calls return the same dict.
+
+        ``ProfileManager.set_config`` calls this when a run starts. The default
+        configuration that a decorator creates at import does without: it records
+        nothing, and the queries (chip, platform, versions) cost milliseconds and a
+        subprocess.
+        """
+        if self._metadata is None:
+            # Collected on every rank, but only rank 0's copy ends up persisted
+            # (see ProfileManager.finalize), so it is treated as global for the run.
+            metadata = collect_metadata(
+                mpi_size=self._size,
+                detail=self._metadata_detail,
+            )
+            # Persisted so post-processing can express timestamps relative to the
+            # start of the run rather than to the first region entry.
+            metadata["start_time_ns"] = self._start_time_ns
+            if self._label is not None:
+                metadata["label"] = self._label
+            if (
+                self._memory_profile_path is not None
+                and self._metadata_detail == "full"
+            ):
+                metadata["memory_profile_path"] = str(self._memory_profile_path)
+            self._metadata = metadata
         return self._metadata

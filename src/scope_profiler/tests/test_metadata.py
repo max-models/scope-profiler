@@ -463,15 +463,15 @@ def test_chip_information_on_macos_and_unknown_systems(monkeypatch):
     monkeypatch.setattr(metadata_module.platform, "processor", lambda: "")
     monkeypatch.setattr(metadata_module.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(metadata_module.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(metadata_module.subprocess, "run", sysctl(0, "Apple M3\n"))
+    monkeypatch.setattr(subprocess, "run", sysctl(0, "Apple M3\n"))
     assert metadata_module._detect_chip_information() == "Apple M3"
-    monkeypatch.setattr(metadata_module.subprocess, "run", sysctl(1, ""))
+    monkeypatch.setattr(subprocess, "run", sysctl(1, ""))
     assert metadata_module._detect_chip_information() == "arm64"
 
     def missing(command, **_):
         raise OSError("no sysctl")
 
-    monkeypatch.setattr(metadata_module.subprocess, "run", missing)
+    monkeypatch.setattr(subprocess, "run", missing)
     assert metadata_module._detect_chip_information() == "arm64"
     monkeypatch.setattr(metadata_module.platform, "system", lambda: "Plan9")
     monkeypatch.setattr(metadata_module.platform, "machine", lambda: "")

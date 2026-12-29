@@ -4,6 +4,10 @@
 
 ### Changed
 
+- `import scope_profiler` loads the readers, exporters and MPI wrappers on first use and takes about
+  half as long on top of NumPy. The names stay where they were (`sp.read_h5`, ...).
+- The machine's metadata (chip, platform, versions) is collected when a run is set up, not when the
+  first `@profile` decorator is applied without one, which cost a subprocess at import.
 - CI: a pull request into `devel` runs the tests on Python 3.12 and 3.14, in parallel. The other
   Pythons, macOS and the coverage run every night on `devel` and on pull requests into `main`. A
   failure of the nightly run opens an issue.

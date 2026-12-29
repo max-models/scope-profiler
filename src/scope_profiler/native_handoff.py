@@ -27,9 +27,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import os
-import shutil
 import sys
-import tempfile
 import weakref
 from pathlib import Path
 
@@ -158,6 +156,8 @@ class NativeCollector:
     """
 
     def __init__(self, rank: int):
+        import tempfile
+
         self.directory = Path(tempfile.mkdtemp(prefix="scope-profiler-native-"))
         self._previous = {name: os.environ.get(name) for name in _ENVIRONMENT}
         os.environ[PREFIX_ENV] = str(self.directory / "native")
@@ -191,6 +191,9 @@ class NativeCollector:
 
     def close(self) -> None:
         """Restore the environment and remove the directory. Idempotent."""
+
+        import shutil
+
         _OPEN.discard(self)
         for name, value in self._previous.items():
             if value is None:
